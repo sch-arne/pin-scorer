@@ -22,8 +22,16 @@ Wurfnummer löschte dort einmal 28 % der Würfe (BUG-008), die Spielerkennung na
 Begründung steht ausführlich in `src/kegel_cv/sinks/payload.py`.
 
 Wie die App zuordnet (`erkenner_id` → Bahn → Anlage → laufendes Spiel →
-`computeBahnState`), steht in `../docs/wurferkennung-plan.md`. Diese Seite ist
-noch nicht gebaut; der Erkenner schreibt bereits.
+`computeBahnState`), steht in `../../docs/wurferkennung-plan.md`. Diese Seite ist
+inzwischen gebaut: Erkannte Würfe gehen direkt in den Satz, korrigiert wird wie
+bei einem getippten Wurf.
+
+Dazu gekommen ist eine Stufe DAVOR, die den Erkenner betrifft: Bevor die App
+seine Würfe annimmt, muss jemand an der Bahn nachweisen, dass er dort steht —
+die App gibt ein zufälliges Kegelbild vor, das gestellt (oder erworfen) werden
+muss. Für den Erkenner ändert das nichts: Er schreibt wie immer, und die Zeilen
+des Nachweises sind ganz normale Zeilen. Es heißt nur, dass Würfe **vor** dem
+Verbinden liegen bleiben — gewollt, denn das sind die Einspielwürfe.
 
 ## Mehrere Spiele gleichzeitig auf einer Anlage
 
@@ -56,7 +64,51 @@ Angelegt werden `erkenner` (die registrierten Geräte) und `erkannter_wurf` (ein
 Wurf je Zeile, mit Realtime). Eine nummerierte Migration braucht es nicht: hier
 wird kein Altbestand umgebaut.
 
-### 2. Login für den Erkenner anlegen
+### 2. In der App anlegen und koppeln — der normale Weg
+
+Seit dem 13.11.2026 entsteht ein Erkenner in der App, nicht im SQL-Editor:
+
+1. **Anlagen → (eigene Anlage) → 👁 Erkenner → ＋ Erkenner.** Name, Bahnen ankreuzen, fertig.
+   Die App legt dabei auch den **Login des Geräts** an (Edge-Function `erkenner-anlegen`, die
+   mit dem geheimen Schlüssel am Server arbeitet) und zeigt einen **Kopplungscode**.
+2. **Am Bahnrechner**, in diesem Ordner:
+
+   ```
+   python tools/erkenner-koppeln.py ABCD-EFGH --url https://<projekt>.supabase.co
+   ```
+
+   Das schreibt alle fünf Werte in die `.env` — bestehende Zeilen werden ersetzt, der Rest
+   bleibt stehen. Die Adresse zeigt die App im Kopplungs-Fenster vollständig an; sie muss
+   mit, weil der Code nicht sagt, zu welchem Projekt er gehört (Test- und
+   Produktionsdatenbank sind zwei verschiedene).
+3. **Prüfen:** `python tools/pins_scorer_pruefen.py`
+4. **In der App verbinden.** Das Gerät darf jetzt einfügen, aber die App nimmt seine Würfe
+   noch nicht: In der Erfassung unter „Bahneinstellung" steht „Verbinden". Dahinter gibt die
+   App ein zufälliges **Kegelbild** vor, das an der Bahn gestellt (oder erworfen) werden muss
+   — der Ortsnachweis. Er prüft in einem Zug, dass jemand vor Ort ist, dass das Gerät läuft
+   und dass die **Bahnzuordnung** stimmt. Erst danach gibt es den Schalter Aus/Automatik.
+   Begründung und Grenzen: `../../docs/wurferkennung-plan.md`, Abschnitt 9.
+
+Drei Dinge, die diesen Weg betreffen:
+
+* **Das Passwort gibt es nirgends zu lesen.** Es entsteht erst beim Einlösen des Codes und
+  steht danach nur in der `.env`. Ein Gerätetausch ist derselbe Weg: neuer Code, neues
+  Passwort (in der App unter „Kopplungscode").
+* **Der Code gilt 15 Minuten und einmal.** Jeder Fehlschlag antwortet gleich — auch das ist
+  Absicht, siehe den Kopf von `supabase/functions/erkenner-koppeln/index.ts`.
+* **Abschalten geht in der App**, nicht am Bahnrechner: `aktiv = false` („Abschalten" in der
+  Erkenner-Liste) nimmt dem Gerät das Einfügerecht, egal ob es noch angemeldet ist.
+
+Dieselbe Kopplung benutzt später das Telefon: `kegel_cv.sinks.kopplung` ist reines Python und
+ohne Fremdpaket, läuft also auch unter Chaquopy (`android/README.md`).
+
+### Der Weg von Hand — Notweg, wenn die App nicht erreichbar ist
+
+Die folgenden drei Schritte sind der ursprüngliche Weg. Sie funktionieren weiter und sind der
+Rückfall, wenn die Edge Functions nicht bereitstehen (etwa in einer frischen Datenbank, in der
+`supabase functions deploy` noch aussteht).
+
+#### Login für den Erkenner anlegen
 
 Dashboard → **Authentication → Users → Add user**: E-Mail und Passwort, *Auto
 Confirm* an. Das ist ein Zugang für ein **Gerät**, kein Mensch — also eine
@@ -85,7 +137,7 @@ Spiele, Profile oder Namen. Der schlimmste Fall eines gestohlenen Zugangs ist
 > und schreibt die ganze Datenbank, auch Klarnamen und fremde Spiele. Der
 > Versand weist einen solchen Schlüssel deshalb aktiv ab.
 
-### 3. Erkenner eintragen
+#### Erkenner eintragen
 
 Im SQL-Editor (der läuft als `postgres`, also ohne `auth.uid()` — die beiden
 Konten stehen deshalb ausgeschrieben):
@@ -115,7 +167,7 @@ sind, übersetzt `erkenner.bahn_zuordnung` das:
 update erkenner set bahn_zuordnung = '{"1":2,"2":3,"3":4,"4":5}' where id = '<erkenner.id>';
 ```
 
-### 4. `.env` auf dem Erkenner-Rechner
+#### `.env` auf dem Erkenner-Rechner
 
 Nach `.env` im Wurzelverzeichnis dieses Ordners (die Datei ist von der
 Versionsverwaltung ausgeschlossen, Vorlage: [`../.env.example`](../.env.example)):
@@ -191,6 +243,9 @@ mit <https://github.com/ni5080/Kegel_CV> klein bleibt:
 | `src/kegel_cv/sinks/factory.py` | Weiche: steht der Pin Scorer in der Umgebung, geht es dorthin (sonst unverändert) |
 | `tests/unit/test_pins_scorer.py` | **neu** — 24 Tests, Schwerpunkt Zugang |
 | `tools/pins_scorer_pruefen.py` | **neu** — Anmeldung und Versand prüfen, ohne Video |
+| `src/kegel_cv/sinks/kopplung.py` | **neu** — Einmal-Code gegen den eigenen Zugang tauschen; reines Python ohne Fremdpaket, läuft deshalb auch unter Chaquopy |
+| `tests/unit/test_kopplung.py` | **neu** — 22 Tests, Schwerpunkt: was NICHT durchkommen darf |
+| `tools/erkenner-koppeln.py` | **neu** — der Code aus der App, und die `.env` schreibt sich selbst |
 
 Eingeschaltet wird über die **Umgebung**, nicht über `config/default.yaml`:
 Welche Datenbank und welcher Erkenner — das gehört zur Installation, nicht in

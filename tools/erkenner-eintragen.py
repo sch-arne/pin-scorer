@@ -1,5 +1,18 @@
 """Traegt einen Erkenner in die Tabelle `erkenner` ein -- und sagt, was in die .env gehoert.
 
+NOTWEG, SEIT DEM 13.11.2026. Der normale Weg ist die App: Anlagen -> (eigene Anlage) ->
+Erkenner -> "+ Erkenner". Dort entsteht die Zeile UND der Login des Geraets, und es faellt
+ein Kopplungscode, mit dem sich der Bahnrechner seinen Zugang selbst holt
+(`erkennung/tools/erkenner-koppeln.py`). Das hier bleibt fuer den Fall, dass die Edge
+Functions nicht bereitstehen -- etwa in einer frischen Datenbank, in der
+`supabase functions deploy` noch aussteht.
+
+Was dieses Werkzeug NICHT kennt, weil es aelter ist als die Spalten: `bahnen` (welche Bahnen
+das Geraet liest) und `art` ('fest'/'mobil'). Beide haben brauchbare Vorgaben -- leer heisst
+"alle Bahnen der Anlage", 'fest' ist die Vorgabe --, und beide lassen sich in der App
+nachtragen.
+
+
     python tools/erkenner-eintragen.py . --email erkennung@example.org
     python tools/erkenner-eintragen.py . --email … --name "Telefon Bahn 5" --bahn 5
 

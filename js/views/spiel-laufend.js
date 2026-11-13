@@ -13,7 +13,7 @@
 
 import { getActiveGame, getGame, saveGame, saveErfassung, setGameStatus, getStandardbilder, saveStandardbilder, getSettings, saveSettings, getWettkampf, getWettkampfGames, saveWettkampf } from '../store.js';
 import { UNMOUNT_EVENT, navigate } from '../router.js';
-import { esc, fehlerText } from '../util.js';
+import { esc, fehlerText, relZeit } from '../util.js';
 import { revealCodeHtml, wireRevealCodes } from '../reveal-code.js';
 import { teilsatzRanges } from '../logic/teilsaetze.js';
 import { computeGameStats } from '../logic/statistik.js';
@@ -28,6 +28,10 @@ import { buildSportwinnerPush } from '../logic/sportwinner-ergebnis.js';
 import { buildKonflikte } from '../logic/sportwinner-konflikte.js';
 import { MODUS, verarbeite } from '../logic/erkennung-strom.js';
 import { bahnFuerLane, erkennerFuerBahn } from '../logic/erkennung-zuordnung.js';
+import {
+  erzeugeAufgabe, besterBefund, istAbgelaufen, restSekunden, kegelText, komplement,
+} from '../logic/erkenner-freigabe.js';
+import { holeTagNachweis } from './erkenner-tag.js';
 import {
   getBruecke, pushErgebnis, holeStatus, holeSportwinnerLive, brueckeStatusInfo, brueckePushText,
 } from '../backend/sw-bruecke.js';
@@ -140,6 +144,12 @@ function initErfassung(c) {
     erkModus: {},
     erkAb: {},
     erkHinweise: [],
+    // Welche Erkenner sind VERBUNDEN -- je Erkenner-id { zeit, weg, bahn }. Vor der
+    // Verbindung bleibt die Erkennung aus, auch wenn ein Gerät an der Bahn hängt: Erst der
+    // Ortsnachweis sagt, dass jemand davorsteht und die Kamera auf die richtige Tafel
+    // zeigt (js/logic/erkenner-freigabe.js). JE ERKENNER und nicht je Bahn -- wer vor Ort
+    // steht, steht vor der ganzen Anlage; `bahn` merkt nur, WO geprüft wurde.
+    erkVerbindung: {},
     bloecke: c.spielerListe.map(() =>
       Array.from({ length: c.saetze }, () => ({
         wuerfe: [],
@@ -175,6 +185,11 @@ function normalizeErfassung(e, c) {
   if (e.erkModus && typeof e.erkModus === 'object') base.erkModus = { ...e.erkModus };
   if (e.erkAb && typeof e.erkAb === 'object') base.erkAb = { ...e.erkAb };
   if (Array.isArray(e.erkHinweise)) base.erkHinweise = e.erkHinweise.slice();
+  // Die Verbindung gehoert dazu: Ohne sie waere nach jedem Neuladen ein neuer Ortsnachweis
+  // faellig -- mitten im Spiel, an der Bahn, wo niemand Zeit dafuer hat.
+  if (e.erkVerbindung && typeof e.erkVerbindung === 'object') {
+    base.erkVerbindung = { ...e.erkVerbindung };
+  }
   base.bloecke = base.bloecke.map((satzArr, sp) => satzArr.map((blk, st) => {
     const old = e.bloecke[sp] && e.bloecke[sp][st];
     if (!old) return blk;
@@ -525,6 +540,10 @@ export function spielLaufendView() {
     if (zpollTimer) { clearInterval(zpollTimer); zpollTimer = null; }
     if (unsub) { try { unsub(); } catch (e) {} unsub = null; }
     if (erkUnsub) { try { erkUnsub(); } catch (e) {} erkUnsub = null; }
+    // Der Takt des Ortsnachweises. Ohne dieses Abräumen fragte er nach dem Verlassen der
+    // Ansicht alle drei Sekunden weiter — im Hintergrund, für eine Bahn, die niemand mehr
+    // ansieht.
+    if (erkFreiTimer) { clearInterval(erkFreiTimer); erkFreiTimer = null; }
     clearTimeout(bpushTimer);
     clearInterval(bstatusTimer);
     clearInterval(swKonfliktTimer);
@@ -620,33 +639,69 @@ export function spielLaufendView() {
   // 4. JE BAHN GETRENNT (`state.erkModus`). Ein Erkenner hängt an einer Bahn. Auf Bahn 2
   //    kann die Kamera mitschreiben, während auf Bahn 3 von Hand erfasst wird — und ein
   //    Erkenner, den es für eine Bahn nicht gibt, hat dort auch keinen Schalter.
+  //
+  // 5. ERST VERBINDEN, DANN STARTEN (`state.erkVerbindung`). Ein Erkenner hat keinen Ein-
+  //    und keinen Ausgang; niemand kann an ihm etwas drücken. Deshalb beweist man vor dem
+  //    Start, dass man an der Bahn steht: Die App gibt ein zufälliges Kegelbild vor, wer
+  //    vor Ort ist stellt es (oder wirft einmal), und die Kamera meldet es. Das prüft in
+  //    einem Zug drei Dinge — jemand ist da, das Gerät läuft, und die BAHNZUORDNUNG stimmt.
+  //    Letzteres ist der eigentliche Gewinn: Zählt Kegel_CV die Tafeln von links, sitzt auf
+  //    den Bahnen 2–5 jede Zuordnung um eins daneben, und auffallen würde das sonst erst
+  //    beim Vergleich der Ergebnisse — nach dem Spiel. Die Logik dazu steht in
+  //    logic/erkenner-freigabe.js, die Verbindung gilt JE ERKENNER (wer vor Ort steht, steht
+  //    vor der ganzen Anlage) und überlebt ein Neuladen.
   let erkMod = null;                 // lazy geladenes backend/erkennung.js
-  let erkListe = [];                 // Erkenner dieser Anlage (aus der DB)
+  let erkListe = [];                 // Erkenner dieser Anlage + meine mobilen (aus der DB)
   let erkUnsub = null;               // Realtime abmelden
   let erkGesehenBis = 0;             // höchste verarbeitete Zeilen-id (nur im Speicher)
   let erkPuffer = [];                // Zeilen, die auf ihren Platz warten
   let erkUngebunden = [];            // eingetragen, aber der Verweis fehlt noch
   let erkBild = null;                // offener Beleg: { wurfId, daten|null, fehler }
+  let erkFrei = null;                // offener Ortsnachweis (siehe erkVerbindeStart)
+  let erkFreiTimer = null;           // sein Takt: nachsehen, ob die Zeile schon da ist
+  let erkPuls = {};                  // Lebenszeichen je Erkenner-id (aus erkenner_puls)
+  let erkKopplung = null;            // frischer Kopplungscode eines mobilen Erkenners
   const erkBlockIds = {};            // "sp:st" -> satz_block.id
 
   const ERK_HINWEISE_MAX = 20;       // mehr als das liest niemand mehr
   const ERK_UNGEBUNDEN_MAX = 50;
+  const ERK_FREI_TAKT_MS = 3000;     // wie oft nach der Nachweis-Zeile gesehen wird
 
-  // Diese drei leben im gespeicherten Zustand, damit sie ein Neuladen überstehen: der
-  // Stichtag wäre sonst nach jedem Reload „jetzt" (und die Erkennung stumm), und ein
-  // Hinweis auf einen verlorenen Wurf wäre genau dann weg, wenn man ihn braucht.
+  // Diese vier leben im gespeicherten Zustand, damit sie ein Neuladen überstehen: der
+  // Stichtag wäre sonst nach jedem Reload „jetzt" (und die Erkennung stumm), ein Hinweis
+  // auf einen verlorenen Wurf wäre genau dann weg, wenn man ihn braucht, und ein neuer
+  // Ortsnachweis wäre mitten im Spiel fällig — an der Bahn, wo niemand Zeit dafür hat.
   if (!state.erkModus || typeof state.erkModus !== 'object') state.erkModus = {};
   if (!state.erkAb || typeof state.erkAb !== 'object') state.erkAb = {};
   if (!Array.isArray(state.erkHinweise)) state.erkHinweise = [];
+  if (!state.erkVerbindung || typeof state.erkVerbindung !== 'object') state.erkVerbindung = {};
 
   const erkMoeglich = () => !zuschauer && linked && !!game.remoteId && !!c.anlageId;
   const erkFuer = (bahn) => erkennerFuerBahn(erkListe, bahn);
 
+  // Ist der Erkenner dieser Bahn verbunden? Das ist die Frage vor dem Schalter.
+  //
+  // Nachgeschlagen wird über die Erkenner-id, nicht über die Bahn: Ein Nachweis an Bahn 3
+  // verbindet dasselbe Gerät auch für Bahn 4 — es ist eine Kamera, und wer vor ihr stand,
+  // stand vor der Anlage. Welche Bahn geprüft wurde, steht in `bahn` und wird angezeigt:
+  // getestet ist die Bahnzuordnung nur dort.
+  function erkVerbindung(bahn) {
+    const e = erkFuer(bahn);
+    if (!e) return null;
+    const v = state.erkVerbindung[e.id];
+    return v && v.zeit ? v : null;
+  }
+
   // Der Schalter kennt zwei Stellungen. MODUS.VORSCHLAG bleibt im Strom bestehen (und ist
   // dort geprüft), hat hier aber keine Oberfläche: Es gibt keine Liste, in der ein Vorschlag
   // landen könnte. Ein alter gespeicherter Wert fällt deshalb auf Automatik zurück.
+  //
+  // OHNE VERBINDUNG IMMER AUS — und zwar hier, an der einen Stelle, über die `erkBahnen`
+  // und damit das Holen und Verarbeiten jeder Zeile läuft. Eine Prüfung nur in der
+  // Oberfläche wäre eine Zusage, die der Datenpfad nicht einhält.
   function erkModus(bahn) {
     if (!erkFuer(bahn)) return MODUS.AUS;
+    if (!erkVerbindung(bahn)) return MODUS.AUS;
     return state.erkModus[String(bahn)] === MODUS.AUS ? MODUS.AUS : MODUS.AUTOMATIK;
   }
   const erkBahnen = () => gameLanes().filter((b) => erkModus(b) !== MODUS.AUS);
@@ -826,19 +881,218 @@ export function spielLaufendView() {
     if (!erkMoeglich()) return;
     try {
       erkMod = await import('../backend/erkennung.js');
-      erkListe = await erkMod.erkennerFuerAnlage(c.anlageId);
-      if (!erkListe.length) { erkMod = null; return; }
+      // ZWEI QUELLEN, und das ist der Unterschied zwischen fest und mobil:
+      //   * die Erkenner DIESER ANLAGE — fest montiert, gehören der Anlage, wer hier
+      //     erfasst darf ihre Stammdaten lesen (`erkenner_select`);
+      //   * MEINE eigenen mobilen — sie hängen an keiner Anlage (ein Telefon wandert, auch
+      //     in fremde Hallen) und werden über den Besitzer gefunden. Ihre Würfe sieht
+      //     ohnehin nur ihr Verwalter, also ich.
+      // Zusammen sind sie, was an den Bahnen dieses Spiels mitschreiben KÖNNTE. Was davon
+      // mitschreibt, entscheidet die Verbindung und der Schalter.
+      const [fest, mobil] = await Promise.all([
+        erkMod.erkennerFuerAnlage(c.anlageId).catch(() => []),
+        erkMod.meineErkenner().catch(() => []),
+      ]);
+      erkListe = [...fest, ...mobil.filter((m) => !fest.some((f) => f.id === m.id))];
+      // Kein Erkenner? Dann bleibt `erkMod` trotzdem geladen: Die Bahneinstellung bietet
+      // „Telefon als Erkenner" an, und dafür braucht sie das Backend.
+      if (!erkListe.length) { render(); return; }
+      erkTagEinlösen();
       erkStichtag(gameLanes().filter((b) => !!erkFuer(b)));
       await erkHolen();
+      erkLadePuls();
       erkUnsub = erkMod.abonniereWuerfe({
         erkennerIds: erkListe.map((e) => e.id),
-        onNeu: (z) => { erkVerarbeite([z]).catch(() => {}); },
+        onNeu: (z) => {
+          erkVerarbeite([z]).catch(() => {});
+          // Während eines offenen Ortsnachweises ist diese Zeile vielleicht GENAU die, auf
+          // die gewartet wird. Sie läuft nicht durch `erkVerarbeite` — dort ist die Bahn
+          // noch nicht aktiv, weil die Verbindung ja erst entstehen soll.
+          if (erkFrei) erkFreiPruefe([z]);
+        },
       });
       render();
     } catch (e) {
       // Ohne Verbindung (oder ohne Recht auf die Tabelle) gibt es keine Erkennung — die
-      // App läuft vollständig weiter, es wird eben getippt.
+      // App läuft vollständig weiter, es wird eben getippt. Kein Toast: Wer gerade erfasst,
+      // kann damit nichts anfangen.
+      //
+      // In die Konsole gehört es trotzdem, und das ist eine Lehre aus diesem Umbau: Fehlt
+      // eine Spalte, weil `schema.sql` auf dieser Datenbank noch nicht eingespielt ist,
+      // sieht es in der Oberfläche genauso aus wie „kein Erkenner eingetragen". Ohne diese
+      // Zeile sucht man den Unterschied zwischen beidem vergebens.
+      console.warn('[erkennung] nicht verfügbar', fehlerText(e));
       erkMod = null;
+    }
+  }
+
+  // Lebenszeichen nachladen: „zuletzt vor 2 Min" statt „kein Erkenner eingetragen".
+  //
+  // Nebenläufig und ohne Folgen bei Fehlschlag: Der Puls ist eine Auskunft, keine
+  // Voraussetzung. Er beantwortet die Frage, die am Spieltag zuerst kommt — läuft das Ding
+  // überhaupt? — und bis zum Trigger in schema.sql konnte sie niemand beantworten.
+  function erkLadePuls() {
+    if (!erkMod || !erkListe.length) return;
+    erkMod.erkennerPuls(erkListe.map((e) => e.id))
+      .then((p) => { erkPuls = p || {}; render(); })
+      .catch(() => {});
+  }
+
+  // Hat jemand gerade den Aufkleber an der Bahn angetippt? Dann liegt der Nachweis im
+  // localStorage (views/erkenner-tag.js) und wird hier eingelöst — einmal, und nur wenn er
+  // zu einem Erkenner gehört, der an einer Bahn DIESES Spiels hängt. Ein Aufkleber von
+  // Bahn 7, während hier auf 2+3 gespielt wird, verbindet nichts.
+  function erkTagEinlösen() {
+    const t = holeTagNachweis();
+    if (!t) return;
+    const e = erkListe.find((x) => x.id === t.erkennerId);
+    if (!e) return;
+    const bahn = gameLanes().find((b) => erkFuer(b) && erkFuer(b).id === e.id);
+    if (bahn == null) return;
+    erkVerbinde(e.id, bahn, 'tag');
+  }
+
+  // ── Der Ortsnachweis: verbinden, bevor gestartet wird ──────────────────────
+  //
+  // Ablauf: Die App würfelt ein Kegelbild, der Mensch an der Bahn stellt es am Bedienpult
+  // (oder wirft einmal), die Kamera meldet die Zeile, die App vergleicht. Die Regeln dazu
+  // sind reine Logik und stehen in logic/erkenner-freigabe.js — hier nur der Betrieb.
+  //
+  // WARUM EIN EIGENER TAKT UND NICHT DER NORMALE WEG: `erkVerarbeite` holt und verarbeitet
+  // nur Zeilen von Bahnen, auf denen die Erkennung LÄUFT. Hier soll sie gerade nicht laufen
+  // — die Verbindung entsteht ja erst. Also wird während des Nachweises getrennt
+  // nachgesehen, mit eigenem Zeitfenster und ohne `erkGesehenBis` anzurühren: Keine dieser
+  // Zeilen gilt als abgearbeitet, sie sollen später (nach dem Stichtag) ganz normal
+  // liegenbleiben.
+  //
+  // WARUM DIE NACHWEIS-ZEILEN NICHT IM SATZ LANDEN: Der Schalter steht noch auf Aus, und
+  // beim Einschalten setzt `erkSetzeModus` den Stichtag auf JETZT — alles, was während des
+  // Nachweises aufgezeichnet wurde, liegt davor. Das ist kein Zufall, sondern der Grund,
+  // warum der Stichtag am Einschalten hängt und nicht am Öffnen des Spiels.
+  function erkVerbindeStart(bahn) {
+    const e = erkFuer(bahn);
+    if (!e || !erkMod) return;
+    erkFrei = {
+      erkennerId: e.id,
+      name: e.name,
+      bahn,
+      aufgabe: erzeugeAufgabe({ bahn }),
+      befund: null,
+      zeilen: 0,
+    };
+    if (erkFreiTimer) clearInterval(erkFreiTimer);
+    erkFreiTimer = setInterval(erkFreiTick, ERK_FREI_TAKT_MS);
+    render();
+  }
+
+  function erkFreiAbbruch() {
+    if (erkFreiTimer) { clearInterval(erkFreiTimer); erkFreiTimer = null; }
+    erkFrei = null;
+    render();
+  }
+
+  async function erkFreiTick() {
+    if (!erkFrei || !erkMod) { erkFreiAbbruch(); return; }
+    if (istAbgelaufen(erkFrei.aufgabe)) {
+      if (erkFreiTimer) { clearInterval(erkFreiTimer); erkFreiTimer = null; }
+      render();
+      return;
+    }
+    try {
+      const zeilen = await erkMod.offeneWuerfe({
+        erkennerIds: [erkFrei.erkennerId],
+        seitZeit: erkFrei.aufgabe.gestellt,
+        limit: 50,
+      });
+      erkFreiPruefe(zeilen);
+    } catch (err) {
+      // Ein Aussetzer der Leitung beendet den Nachweis nicht — der nächste Takt sieht
+      // erneut nach. Das Zeitfenster läuft davon unabhängig ab.
+    }
+    render();
+  }
+
+  // Zeilen gegen die offene Aufgabe prüfen. Kommt von zwei Seiten: aus dem Takt (Nachsehen)
+  // und aus Realtime (eine Zeile, die gerade eintrifft).
+  function erkFreiPruefe(zeilen) {
+    if (!erkFrei) return;
+    const mitBahn = (zeilen || []).map((z) => {
+      const erk = erkListe.find((x) => x.id === z.erkenner_id) || null;
+      return { ...z, bahn: bahnFuerLane(erk, z.lane) };
+    });
+    erkFrei.zeilen = mitBahn.length;
+    const b = besterBefund(erkFrei.aufgabe, mitBahn);
+    if (!b) return;
+    erkFrei.befund = b;
+    if (b.ergebnis === 'treffer' || b.ergebnis === 'anzahl') {
+      erkVerbinde(erkFrei.erkennerId, erkFrei.bahn, b.ergebnis === 'treffer' ? 'bild' : 'anzahl');
+    }
+    render();
+  }
+
+  // Die Verbindung setzen. `weg` sagt, WIE sie entstanden ist — das ist später die einzige
+  // Auskunft darüber, wie belastbar sie ist:
+  //   'bild'   — das vorgegebene Kegelbild kam zurück. Bahnzuordnung mitbewiesen.
+  //   'anzahl' — nur die Holzzahl passte (der Erkenner meldete keine Kegelnummern).
+  //   'egal'   — jemand hat „trotzdem verbinden" gewählt: Lebenszeichen, kein Bildbeweis.
+  //   'tag'    — über den Aufkleber an der Bahn.
+  function erkVerbinde(erkennerId, bahn, weg) {
+    if (erkFreiTimer) { clearInterval(erkFreiTimer); erkFreiTimer = null; }
+    state.erkVerbindung[erkennerId] = { zeit: new Date().toISOString(), weg, bahn };
+    erkFrei = null;
+    persistLocalOnly();
+    const wie = weg === 'bild' ? ' — Bahnzuordnung bestätigt'
+      : (weg === 'tag' ? ' — über den Aufkleber' : '');
+    toast(`Erkenner verbunden (Bahn ${bahn})${wie}`);
+    render();
+  }
+
+  // Die Verbindung lösen. Der Weg zurück, wenn der Verdacht aufkommt, dass die Kamera auf
+  // die falsche Tafel zeigt: trennen, neu nachweisen — diesmal an einer anderen Bahn.
+  function erkTrennen(bahn) {
+    const e = erkFuer(bahn);
+    if (!e) return;
+    delete state.erkVerbindung[e.id];
+    gameLanes().forEach((b) => {
+      if (erkFuer(b) && erkFuer(b).id === e.id) state.erkModus[String(b)] = MODUS.AUS;
+    });
+    erkPuffer = erkPuffer.filter((z) => !gameLanes().includes(z.bahn)
+      || !erkFuer(z.bahn) || erkFuer(z.bahn).id !== e.id);
+    persistLocalOnly();
+    render();
+    toast(`${e.name}: Verbindung gelöst`);
+  }
+
+  // Ein Telefon als mobilen Erkenner anlegen — für die Bahn, an der man gerade steht.
+  //
+  // Es hängt bewusst an KEINER Anlage: Ein Telefon wandert, und `erkenner_insert` erlaubt
+  // eine fremde Anlage ohnehin nicht. Gefunden wird es über den Besitzer (`meineErkenner`),
+  // und seine Würfe sieht nur sein Verwalter — also der, der es angelegt hat.
+  async function erkTelefonKoppeln(bahn) {
+    if (!erkMoeglich()) { toast('Dafür muss das Spiel geteilt sein'); return; }
+    try {
+      if (!erkMod) erkMod = await import('../backend/erkennung.js');
+      toast('Lege Erkenner an …');
+      const neu = await erkMod.erkennerAnlegen({
+        name: `Telefon Bahn ${bahn}`,
+        art: 'mobil',
+        bahnen: [bahn],
+      });
+      erkKopplung = { code: neu && neu.code, name: (neu && neu.name) || 'Telefon', bahn };
+      erkListe = [...erkListe, {
+        id: neu.id,
+        name: neu.name,
+        aktiv: true,
+        art: 'mobil',
+        anlage_id: null,
+        bahn_nummer: null,
+        bahnen: Array.isArray(neu.bahnen) ? neu.bahnen : [bahn],
+        bahn_zuordnung: {},
+        gesehen_am: null,
+      }];
+      render();
+    } catch (e) {
+      toast('Anlegen fehlgeschlagen: ' + fehlerText(e));
     }
   }
 
@@ -852,6 +1106,14 @@ export function spielLaufendView() {
       erkPuffer = erkPuffer.filter((z) => z.bahn !== bahn);
       persistLocalOnly(); render();
       toast(`Erkennung Bahn ${bahn} aus`);
+      return;
+    }
+    // Ohne Verbindung geht Automatik nicht. Der Schalter ist in diesem Zustand gar nicht
+    // sichtbar — der Riegel steht hier trotzdem, weil `erkModus` sonst die einzige Stelle
+    // wäre, die ihn kennt, und ein künftiger zweiter Aufrufer ihn stillschweigend umgehen
+    // könnte.
+    if (!erkVerbindung(bahn)) {
+      toast('Erst verbinden: Nachweis an der Bahn fehlt');
       return;
     }
     state.erkModus[k] = MODUS.AUTOMATIK;
@@ -939,20 +1201,160 @@ export function spielLaufendView() {
         nur in der Datenbank. Ohne ihn stünde nach einem Neuladen jeder Wurf doppelt im Satz.</p>`;
     }
     const e = erkFuer(bahn);
-    if (!e) {
-      return `<p class="erf-lane-sub">👁 Für Bahn ${bahn} ist kein Erkenner eingetragen.</p>`;
-    }
+    if (!e) return erkPanelOhne(bahn);
+    if (erkFrei && erkFrei.bahn === bahn) return erkPanelNachweis(bahn, e);
+    if (!erkVerbindung(bahn)) return erkPanelGetrennt(bahn, e);
+    return erkPanelVerbunden(bahn, e);
+  }
+
+  // Der Kopf jedes der vier Zustände — Zeichen, Name, Lebenszeichen. Das Lebenszeichen ist
+  // die Angabe, die am Spieltag zuerst gebraucht wird: „läuft das Ding überhaupt?"
+  function erkKopf(e) {
+    const p = erkPuls[e.id] || {};
+    const gesehen = e.gesehen_am || p.gesehenAm || null;
+    const puls = gesehen
+      ? `<span class="erf-erk-puls is-on">🟢 zuletzt ${relZeit(gesehen)}</span>`
+      : '<span class="erf-erk-puls">⚪ noch kein Wurf</span>';
+    return `
+      <div class="erf-erk-head">
+        <span class="erf-erk-title">${e.art === 'mobil' ? '📱' : '👁'} Erkennung</span>
+        <span class="erf-erk-name">${esc(e.name || 'Kamera')}</span>
+        ${puls}
+      </div>`;
+  }
+
+  // 1. Kein Gerät für diese Bahn. Bisher stand hier ein Satz und sonst nichts — und
+  //    niemand wusste, ob das heilbar ist. Jetzt stehen die zwei Wege daneben, die es gibt.
+  function erkPanelOhne(bahn) {
+    const frisch = erkKopplung && erkKopplung.bahn === bahn ? erkKopplungPanel() : '';
+    return `
+      <div class="erf-erk">
+        <div class="erf-erk-head"><span class="erf-erk-title">👁 Erkennung</span></div>
+        <p class="erf-lane-sub">Für Bahn ${bahn} ist kein Erkenner eingetragen. Ein festes
+          Gerät trägt der Besitzer der Anlage unter „Anlagen → Erkenner" ein — oder du
+          stellst ein Telefon vor die Tafel.</p>
+        ${frisch || `<button type="button" class="erf-btn" data-act="erk-telefon"
+          data-erkbahn="${bahn}">📱 Telefon als Erkenner für Bahn ${bahn}</button>`}
+      </div>`;
+  }
+
+  // Der Kopplungscode eines gerade angelegten Telefons. Er gilt 15 Minuten; wer ihn jetzt
+  // nicht eintippt, braucht einen neuen — deshalb steht er groß da und nicht als Toast.
+  function erkKopplungPanel() {
+    const code = String(erkKopplung.code || '').replace(/(.{4})(?=.)/g, '$1-');
+    return erkKopplung.code
+      ? `<div class="erf-erk-code">
+           <p class="erf-erk-code-wert">${esc(code)}</p>
+           <p class="erf-lane-sub">In der Kegel_CV-App auf dem Telefon unter „Koppeln"
+             eingeben — 15 Minuten gültig, einmal einlösbar. Danach das Telefon auf ein
+             Stativ, Tafel im Bild, und hier verbinden.</p>
+         </div>`
+      : `<p class="erf-lane-sub">Der Erkenner ist angelegt, aber es kam kein Code zurück.
+           Unter „Anlagen → Erkenner" lässt sich einer nachholen.</p>`;
+  }
+
+  // 2. Gerät da, aber nicht verbunden. Der Knopf, um den es dem Nutzer geht.
+  function erkPanelGetrennt(bahn, e) {
+    const p = erkPuls[e.id] || {};
+    const andere = gameLanes().filter((b) => b !== bahn
+      && erkFuer(b) && erkFuer(b).id === e.id);
+    // Hört das Gerät von Bahnen, die dieses Spiel nicht bespielt, ist das noch kein Fehler
+    // (auf der Anlage läuft vielleicht ein zweites Spiel) — aber es ist der Hinweis, den man
+    // vor dem Nachweis lesen will.
+    const gehoert = p.bahnen && p.bahnen.length
+      ? `<p class="erf-lane-sub">Zuletzt gehört von Bahn ${p.bahnen.join(', ')}.</p>`
+      : '';
+    // Der Kopplungscode eines gerade angelegten Telefons gehört AUCH hierher: Sobald es
+    // angelegt ist, findet `erkFuer` es, und dieser Zustand hier ist der nächste. Stünde der
+    // Code nur im Zustand „kein Erkenner", wäre er nie zu sehen — angelegt und Code weg.
+    const frisch = erkKopplung && erkKopplung.bahn === bahn ? erkKopplungPanel() : '';
+    return `
+      <div class="erf-erk">
+        ${erkKopf(e)}
+        ${frisch}
+        <p class="erf-lane-sub">Nicht verbunden. Zum Starten einmal nachweisen, dass du an
+          der Bahn stehst — das prüft zugleich, ob die Kamera auf die richtige Tafel zeigt.
+          ${andere.length ? `Der Nachweis gilt dann auch für Bahn ${andere.join(', ')}.` : ''}</p>
+        ${gehoert}
+        <button type="button" class="erf-btn done" data-act="erk-verbinden"
+          data-erkbahn="${bahn}">🔗 Verbinden (Bahn ${bahn})</button>
+      </div>`;
+  }
+
+  // 3. Der offene Nachweis: die Aufgabe, die Uhr, und was bisher kam.
+  function erkPanelNachweis(bahn, e) {
+    const a = erkFrei.aufgabe;
+    const rest = restSekunden(a);
+    const ab = istAbgelaufen(a);
+    const b = erkFrei.befund;
+
+    // Die Raute zeigt die Kegel, die STEHEN sollen: die anderen sind ausgegraut („liegen").
+    // Bewusst nicht gold — gold heißt in dieser App „gefallen", und genau das wäre hier das
+    // Gegenteil der Aufgabe.
+    const raute = miniRaute([], false, komplement(a.kegel));
+
+    const stand = ab
+      ? `<p class="erf-erk-warn">Die Zeit ist um. ${erkFrei.zeilen
+          ? 'Es kamen Zeilen, aber keine passte.'
+          : 'Von diesem Gerät kam nichts — läuft Kegel_CV? Zeigt die Kamera auf diese Tafel?'}</p>`
+      : `<p class="erf-lane-sub">Noch ${rest} Sekunden. ${erkFrei.zeilen
+          ? `${erkFrei.zeilen} Zeile${erkFrei.zeilen === 1 ? '' : 'n'} eingegangen.`
+          : 'Warte auf das Gerät …'}</p>`;
+
+    // „Trotzdem verbinden" gibt es nur, wenn eine Zeile DIESER Bahn kam: Dann ist das
+    // Lebenszeichen echt, nur das Bild passte nicht (ein geworfener Ball zum Beispiel —
+    // welche Kegel fallen, bestimmt niemand). Ohne jede Zeile wäre es blindes Einschalten.
+    const trotzdem = b && b.ergebnis === 'andere'
+      ? `<p class="erf-erk-warn">Das Gerät liefert — aber ein anderes Bild
+           (gefallen: ${esc(kegelText(b.gefallen) === '—' ? `${b.anzahl} Holz` : kegelText(b.gefallen))}).
+           Das ist ein Lebenszeichen, kein Beweis für die Bahnzuordnung.</p>
+         <button type="button" class="erf-btn" data-act="erk-trotzdem"
+           data-erkbahn="${bahn}">Trotzdem verbinden</button>`
+      : '';
+
+    return `
+      <div class="erf-erk">
+        ${erkKopf(e)}
+        <p class="erf-lane-sub"><strong>Stelle auf Bahn ${bahn} dieses Kegelbild</strong> —
+          die hellen Kegel sollen stehen bleiben (${esc(kegelText(a.kegel))}). Oder wirf
+          einmal: Auch dann meldet sich das Gerät, nur ohne Beweis für die Bahn.</p>
+        <div class="erf-erk-aufgabe">${raute}</div>
+        ${stand}
+        ${trotzdem}
+        <div class="erf-erk-switch">
+          ${ab ? `<button type="button" class="erf-btn" data-act="erk-verbinden"
+            data-erkbahn="${bahn}">Neue Aufgabe</button>` : ''}
+          <button type="button" class="erf-btn" data-act="erk-frei-ab">Abbrechen</button>
+        </div>
+      </div>`;
+  }
+
+  // 4. Verbunden: der Schalter von vorher, unverändert — plus die Auskunft, woran die
+  //    Verbindung hängt. „Geprüft an Bahn 3" ist dabei die ehrliche Angabe: Ein Nachweis
+  //    gilt für das GERÄT, getestet ist die Bahnzuordnung nur an der einen Bahn.
+  function erkPanelVerbunden(bahn, e) {
+    const v = erkVerbindung(bahn);
     const modus = erkModus(bahn);
     const hinweise = erkHinweiseFuer(bahn);
     const blk = current();
     const imSatz = Array.isArray(blk.erkannt) ? blk.erkannt.filter((x) => x != null).length : 0;
     const ab = state.erkAb[String(bahn)];
+    // Vier Wege, vier verschieden belastbare Verbindungen — und das soll dastehen. „Geprüft
+    // an Bahn 3" ist dabei die ehrliche Einschränkung: Der Nachweis gilt für das GERÄT, aber
+    // getestet wurde die Bahnzuordnung nur an der einen Bahn.
+    const GUETE = {
+      bild: `Bahnzuordnung bestätigt (geprüft an Bahn ${v.bahn} um ${erkUhr(v.zeit)})`,
+      anzahl: `Holzzahl passte, Kegelnummern fehlten (Bahn ${v.bahn}, ${erkUhr(v.zeit)})`,
+      tag: `über den Aufkleber an Bahn ${v.bahn} um ${erkUhr(v.zeit)}`,
+      egal: `nur Lebenszeichen, kein Bildbeweis (Bahn ${v.bahn}, ${erkUhr(v.zeit)})`,
+    };
+    const guete = GUETE[v.weg] || GUETE.egal;
     return `
       <div class="erf-erk">
-        <div class="erf-erk-head">
-          <span class="erf-erk-title">👁 Erkennung</span>
-          <span class="erf-erk-name">${esc(e.name || 'Kamera')}</span>
-        </div>
+        ${erkKopf(e)}
+        <p class="erf-erk-verb">🔗 Verbunden — ${esc(guete)}
+          <button type="button" class="icon-btn" data-act="erk-trennen" data-erkbahn="${bahn}"
+            aria-label="Verbindung lösen" title="Verbindung lösen">✕</button></p>
         <div class="erf-erk-switch" role="group" aria-label="Erkennung Bahn ${bahn}">
           <button type="button" class="erf-btn${modus === MODUS.AUS ? ' is-on' : ''}"
             data-erkmodus="aus" data-erkbahn="${bahn}">Aus</button>
@@ -3228,6 +3630,20 @@ export function spielLaufendView() {
     act('erk-verwerfen', erkVerwerfeSatz);
     act('erk-hinweise-weg', () =>
       erkHinweiseLoeschen(laneOf(state.aktiverSpieler, state.aktiverSatz)));
+    // Der Ortsnachweis. `data-erkbahn` statt der aktiven Bahn, weil die Bahneinstellung zu
+    // EINER bestimmten Bahn gehört — die aktive kann inzwischen eine andere sein.
+    const mitBahn = (name, fn) => {
+      const el = root.querySelector(`[data-act="${name}"]`);
+      if (el) el.addEventListener('click', () => fn(parseInt(el.dataset.erkbahn, 10)));
+    };
+    mitBahn('erk-verbinden', erkVerbindeStart);
+    mitBahn('erk-telefon', erkTelefonKoppeln);
+    mitBahn('erk-trennen', erkTrennen);
+    mitBahn('erk-trotzdem', (bahn) => {
+      const e = erkFuer(bahn);
+      if (e) erkVerbinde(e.id, bahn, 'egal');
+    });
+    act('erk-frei-ab', erkFreiAbbruch);
     const erkBildBtn = root.querySelector('[data-act="erk-bild"]');
     if (erkBildBtn) {
       erkBildBtn.addEventListener('click', () =>

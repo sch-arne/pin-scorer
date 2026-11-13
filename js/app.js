@@ -19,6 +19,7 @@ import { importSwWebView } from './views/import-sw-web.js';
 import { importWurfdatenView } from './views/import-wurfdaten.js';
 import { overlayView } from './views/overlay.js';
 import { beamerView } from './views/beamer.js';
+import { erkennerTagView } from './views/erkenner-tag.js';
 
 register('/menu', menuView);
 register('/neues-spiel', neuesSpielView);
@@ -47,6 +48,9 @@ register('/overlay', overlayView);
 // Beamer-Ergebnistafel fuer die Leinwand im Saal: #/beamer?code=XXXX (zweites Geraet am
 // Beamer; am eigenen Geraet geht es ohne URL ueber den Vollbild-Knopf im Grafik-Panel).
 register('/beamer', beamerView);
+// Der NFC-/QR-Aufkleber an der Bahn: #/erkenner?code=XXXX. Loest den Code auf und
+// hinterlegt den Ortsnachweis fuer die Erfassung (js/views/erkenner-tag.js).
+register('/erkenner', erkennerTagView);
 
 start({ mount: '#app', notFound: menuView });
 

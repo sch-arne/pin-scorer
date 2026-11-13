@@ -1,4 +1,15 @@
-// Transport der erkannten Würfe: aus der Tabelle `erkannter_wurf` in die App.
+// Transport der erkannten Würfe: aus der Tabelle `erkannter_wurf` in die App — und die
+// Verwaltung der Erkenner selbst (anlegen, umbenennen, Bahnen setzen, Kopplungscodes).
+//
+// Die Verwaltung steht hier und nicht in der Ansicht, weil sie dieselbe Leitung benutzt und
+// dieselben Fallen hat. Zwei davon lohnen eine Notiz:
+//   * ANGELEGT wird über eine Edge-Function, nicht über PostgREST. Die ZEILE in `erkenner`
+//     dürfte die App selbst schreiben; der LOGIN des Geräts nicht — dafür braucht es den
+//     geheimen Schlüssel, und der darf nicht in den Browser.
+//   * Die CODES liegen in `erkenner_code`, einer eigenen Tabelle. Zeilen-Sicherheit kennt
+//     keine Spalten, und `erkenner` darf jedes Gerät auf der Anlage lesen (es braucht die
+//     Stammdaten, um eine Wurfzeile zu deuten) — als Spalten hätte jeder Mitspieler den
+//     Aufkleber-Code mitgelesen.
 //
 // Wird nur LAZY geladen (dynamic import), wie der ganze Sync — ohne Verbindung läuft die
 // App vollständig weiter, nur eben ohne Erkennung.
@@ -19,7 +30,14 @@
 //    auf die neue Zeile. Beim Zuordnen (update) brauchen wir die Rückgabe dagegen, denn
 //    `0 Zeilen` ist die Antwort der Datenbank auf „die gehört dir nicht".
 
-import { supabase } from './supabase.js';
+import { supabase, SUPABASE_URL } from './supabase.js';
+import { kontoId } from './geraet.js';
+
+// Die Projektadresse wird WEITERGEREICHT, weil die Oberfläche sie anzeigen muss: Der
+// Kopplungscode allein sagt nicht, zu welchem Projekt er gehört, und Test- und
+// Produktionsdatenbank sind zwei verschiedene. Wer am Bahnrechner die falsche Adresse
+// angibt, bekommt „der Code gilt nicht" — und sucht den Fehler beim Code.
+export { SUPABASE_URL };
 import { WURF_SELECT, erkennerAusZeile, nurGemessenes } from '../logic/erkennung-zeilen.js';
 
 // Die Spaltenliste und die Zeilen-Umformungen stehen in logic/erkennung-zeilen.js — sie
@@ -27,15 +45,216 @@ import { WURF_SELECT, erkennerAusZeile, nurGemessenes } from '../logic/erkennung
 // mitgeladen werden. Hier nur weitergereicht, damit Aufrufer eine Anlaufstelle haben.
 export { WURF_SELECT, erkennerAusZeile, nurGemessenes };
 
+// Die Spalten eines Erkenners, die die App braucht. `erkenner_code` ist NICHT dabei und
+// kann es auch nicht sein — die Codes liegen in einer eigenen Tabelle, die nur der
+// Verwalter lesen darf (siehe `codeLesen` unten und die Begründung in schema.sql).
+const ERK_SELECT = 'id, name, aktiv, art, anlage_id, bahnen, bahn_zuordnung, gesehen_am, '
+  + 'bahn:bahn_id(nummer)';
+
 export async function erkennerFuerAnlage(anlageId) {
   if (!anlageId) return [];
   const { data, error } = await supabase
     .from('erkenner')
-    .select('id, name, aktiv, anlage_id, bahn_zuordnung, bahn:bahn_id(nummer)')
+    .select(ERK_SELECT)
     .eq('anlage_id', anlageId)
     .eq('aktiv', true);
   if (error) throw error;
   return (data || []).map(erkennerAusZeile);
+}
+
+// Meine eigenen MOBILEN Erkenner — die, die ich mitbringe.
+//
+// Sie hängen bewusst an keiner Anlage (`anlage_id is null`): Ein Telefon wandert, auch in
+// fremde Hallen, und `erkenner_insert` erlaubt eine fremde Anlage ohnehin nicht. Gefunden
+// werden sie deshalb nicht über die Anlage des Spiels, sondern über den Besitzer — und
+// gesehen werden ihre Würfe über `pins_erkenner_verwalter`, den ersten Zweig von
+// `pins_wurf_lesbar`.
+export async function meineErkenner() {
+  const uid = await kontoId();
+  if (!uid) return [];
+  const { data, error } = await supabase
+    .from('erkenner')
+    .select(ERK_SELECT)
+    .eq('besitzer', uid)
+    .eq('art', 'mobil')
+    .eq('aktiv', true)
+    .order('name', { ascending: true });
+  if (error) throw error;
+  return (data || []).map(erkennerAusZeile);
+}
+
+// Alle Erkenner einer Anlage — auch die abgeschalteten. Für die Verwaltung, wo `aktiv`
+// umschaltbar sein muss; die Erfassung nimmt `erkennerFuerAnlage` und sieht nur die aktiven.
+export async function erkennerVerwalten(anlageId) {
+  if (!anlageId) return [];
+  const { data, error } = await supabase
+    .from('erkenner')
+    .select(ERK_SELECT)
+    .eq('anlage_id', anlageId)
+    .order('name', { ascending: true });
+  if (error) throw error;
+  return (data || []).map(erkennerAusZeile);
+}
+
+// Lebenszeichen: läuft das Gerät, und von welchen Bahnen hört man es?
+//
+// Über eine RPC und nicht über `erkannter_wurf`, weil die Tabelle hinter `pins_wurf_lesbar`
+// liegt und das ein laufendes Spiel an genau dieser Bahn verlangt. Der Besitzer einer Anlage
+// sähe den Zustand seiner eigenen Geräte sonst nur, während er selbst spielt.
+//
+// `bahnen_zuletzt` ist das Mittel gegen den Fehler, der am Spieltag nicht zu finden ist:
+// Steht dort 1,2,3,4, während die Anlage die Bahnen 2–5 hat, fehlt `bahn_zuordnung`.
+export async function erkennerPuls(ids) {
+  const liste = (ids || []).filter(Boolean);
+  if (!liste.length) return {};
+  const { data, error } = await supabase.rpc('erkenner_puls', { p_ids: liste });
+  if (error) throw error;
+  const aus = {};
+  (data || []).forEach((z) => {
+    aus[z.id] = {
+      gesehenAm: z.gesehen_am || null,
+      bahnen: Array.isArray(z.bahnen_zuletzt) ? z.bahnen_zuletzt : [],
+      zeilen1h: z.zeilen_1h || 0,
+    };
+  });
+  return aus;
+}
+
+// --- Verwaltung --------------------------------------------------------------
+
+// Einen Erkenner anlegen. Geht NUR über die Edge-Function: Die Zeile dürfte die App selbst
+// schreiben, den LOGIN des Geräts nicht — dafür braucht es den geheimen Schlüssel, und der
+// darf nicht in den Browser (siehe functions/erkenner-anlegen/index.ts).
+//
+// Zurück kommt die Zeile plus der KOPPLUNGSCODE. Er ist das Einzige, was danach noch zum
+// Gerät muss; ein Passwort gibt es an dieser Stelle gar nicht, es entsteht erst beim
+// Einlösen.
+export async function erkennerAnlegen({ anlageId, name, art = 'fest', bahnen = [], bahnZuordnung = {} }) {
+  const { data, error } = await supabase.functions.invoke('erkenner-anlegen', {
+    body: {
+      anlage_id: art === 'mobil' ? null : anlageId,
+      name,
+      art,
+      bahnen,
+      bahn_zuordnung: bahnZuordnung,
+    },
+  });
+  if (error) throw new Error(await functionMeldung(error, 'Der Erkenner konnte nicht angelegt werden.'));
+  return data;
+}
+
+// Die Meldung einer Edge-Function auspacken. supabase-js legt sie nicht in `error.message`,
+// sondern lässt die Antwort im `context` stehen — ohne dieses Auspacken steht in der
+// Oberfläche „FunctionsHttpError" statt „Diese Anlage gehört einem anderen Konto".
+async function functionMeldung(error, ersatz) {
+  try {
+    const text = (await error.context?.json())?.error;
+    if (text) return String(text);
+  } catch { /* kein JSON-Body */ }
+  return ersatz;
+}
+
+// Name, Umfang, Übersetzung, aktiv — alles, was ein Mensch an einem eingetragenen Gerät
+// ändert. Über PostgREST und damit durch die Policies: `erkenner_update` lässt nur den
+// Besitzer ran (supabase/policies.sql).
+export async function erkennerAendern(id, felder) {
+  const row = {};
+  if ('name' in felder) row.name = String(felder.name || '').trim().slice(0, 80);
+  if ('aktiv' in felder) row.aktiv = !!felder.aktiv;
+  if ('bahnen' in felder) {
+    row.bahnen = [...new Set((felder.bahnen || []).map(Number))]
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 99)
+      .sort((a, b) => a - b);
+  }
+  if ('bahnZuordnung' in felder) row.bahn_zuordnung = felder.bahnZuordnung || {};
+  if (!Object.keys(row).length) return null;
+  const { data, error } = await supabase
+    .from('erkenner').update(row).eq('id', id).select(ERK_SELECT).maybeSingle();
+  if (error) throw error;
+  return data ? erkennerAusZeile(data) : null;
+}
+
+// Einen Erkenner löschen. `erkannter_wurf` hängt mit `on delete cascade` daran — die Würfe
+// gehen also mit, Tafelbilder eingeschlossen. Genau dafür ist es gedacht (siehe die
+// Begründung von `pins_erkenner_verwalter` in policies.sql); die Oberfläche muss es sagen.
+//
+// Der Geräte-Login in `auth.users` bleibt stehen: Löschen darf ihn nur der geheime
+// Schlüssel. Er ist danach wirkungslos — ohne Zeile in `erkenner` erlaubt ihm
+// `erkannter_wurf_insert` nichts mehr.
+export async function erkennerLoeschen(id) {
+  const { error } = await supabase.from('erkenner').delete().eq('id', id);
+  if (error) throw error;
+  return true;
+}
+
+// --- Codes -------------------------------------------------------------------
+
+// Alphabet und Form wie in `functions/erkenner-anlegen/index.ts`: ohne 0/O und 1/I/L, weil
+// der Code vorgelesen, abgetippt und von Bildschirmfotos abgelesen wird.
+const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const CODE_MINUTEN = 15;
+
+function wuerfelCode(laenge = 8) {
+  const roh = new Uint8Array(laenge);
+  crypto.getRandomValues(roh);
+  return Array.from(roh, (b) => CODE_ALPHABET[b % CODE_ALPHABET.length]).join('');
+}
+
+// Den Stand der Codes eines Erkenners lesen. Nur der Verwalter bekommt hier etwas
+// (`erkenner_code_select`); für jeden anderen ist die Antwort leer, und das ist kein Fehler.
+export async function codeLesen(erkennerId) {
+  const { data, error } = await supabase
+    .from('erkenner_code')
+    .select('erkenner_id, kopplungs_code, code_gueltig_bis, tag_code')
+    .eq('erkenner_id', erkennerId)
+    .maybeSingle();
+  if (error) throw error;
+  return data || null;
+}
+
+// Einen neuen Kopplungscode erzeugen — der Weg beim Gerätetausch.
+//
+// WARUM HIER UND NICHT IN DER FUNCTION: Für den Code braucht es keinen geheimen Schlüssel,
+// nur das Schreibrecht auf `erkenner_code`, und das hat der Verwalter. Die Function ist nur
+// nötig, wo ein Auth-Benutzer entsteht.
+//
+// Das alte Gerät verliert dadurch NICHTS — seine Anmeldung läuft weiter, bis jemand den
+// neuen Code einlöst (dann wird das Passwort neu gesetzt). Wer ein Gerät wirklich
+// abschalten will, nimmt `aktiv = false`: ohne `aktiv` darf es nicht einfügen.
+export async function codeNeu(erkennerId) {
+  const code = wuerfelCode();
+  const gueltigBis = new Date(Date.now() + CODE_MINUTEN * 60_000).toISOString();
+  const { error } = await supabase
+    .from('erkenner_code')
+    .upsert({
+      erkenner_id: erkennerId,
+      kopplungs_code: code,
+      code_gueltig_bis: gueltigBis,
+      code_versuche: 0,
+    }, { onConflict: 'erkenner_id' });
+  if (error) throw error;
+  return { code, gueltigBis };
+}
+
+// Der Aufkleber-Code: einmal erzeugt, bleibt er stehen — er klebt an der Bahn. Ein zweiter
+// Aufruf ersetzt ihn (neuer Aufkleber, alter wird wertlos).
+export async function tagCodeNeu(erkennerId) {
+  const code = wuerfelCode(10);
+  const { error } = await supabase
+    .from('erkenner_code')
+    .upsert({ erkenner_id: erkennerId, tag_code: code }, { onConflict: 'erkenner_id' });
+  if (error) throw error;
+  return code;
+}
+
+// Welcher Erkenner klebt hinter diesem Aufkleber-Code? Über die RPC, weil der Erfasser des
+// Abends die Code-Tabelle nicht lesen darf — dort ist der Besitz des Codes die
+// Berechtigung (siehe `erkenner_per_tag` in policies.sql).
+export async function erkennerPerTag(code) {
+  const { data, error } = await supabase.rpc('erkenner_per_tag', { p_code: code });
+  if (error) throw error;
+  const zeile = Array.isArray(data) ? data[0] : data;
+  return zeile ? erkennerAusZeile(zeile) : null;
 }
 
 // Die noch offenen Würfe dieser Erkenner. `seitId` ist der Stand aus
@@ -46,17 +265,20 @@ export async function erkennerFuerAnlage(anlageId) {
 // den Schwung zu begrenzen und keine Zeile zu überspringen. Die fachliche Reihenfolge stellt
 // `sortiereZeilen` im Strom her, und die ist eine andere (nachgelieferte Würfe tragen eine
 // neue id, aber ihre alte Zeit).
-export async function offeneWuerfe({ erkennerIds, seitId = 0, limit = 200 }) {
+// `seitZeit` (ISO) ist für den ORTSNACHWEIS da und nur dafür: Dort wird auf eine Zeile
+// gewartet, die in den letzten Minuten entstanden ist, und ohne diese Grenze könnten 200
+// alte, nie zugeordnete Zeilen sie aus dem Fenster schieben — `limit` schneidet von hinten.
+export async function offeneWuerfe({ erkennerIds, seitId = 0, seitZeit = null, limit = 200 }) {
   if (!erkennerIds || !erkennerIds.length) return [];
-  const { data, error } = await supabase
+  let q = supabase
     .from('erkannter_wurf')
     .select(WURF_SELECT)
     .in('erkenner_id', erkennerIds)
     .is('satz_block_id', null)
     .is('verworfen_grund', null)
-    .gt('id', seitId)
-    .order('id', { ascending: true })
-    .limit(limit);
+    .gt('id', seitId);
+  if (seitZeit) q = q.gte('recorded_at', seitZeit);
+  const { data, error } = await q.order('id', { ascending: true }).limit(limit);
   if (error) throw error;
   return data || [];
 }

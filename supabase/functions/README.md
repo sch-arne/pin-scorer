@@ -155,3 +155,66 @@ curl -s -X POST "https://<PROJECT_REF>.supabase.co/functions/v1/sportwinner-prox
 
 Und in den Function-Logs darf **kein** Antwortinhalt stehen — geloggt werden nur Kommandoname
 und Statuscode, weil die Antworten Klarnamen von Spielern tragen.
+
+## `erkenner-anlegen` und `erkenner-koppeln`
+
+Die beiden Hälften des Weges, auf dem ein Erkenner (Kamera/Rechner an der Bahn, später ein
+Telefon) zu seinem eigenen Zugang kommt. Ohne sie bleibt nur der Notweg über den SQL-Editor
+plus `tools/erkenner-eintragen.py` — drei uuids abschreiben, und bei einem Zahlendreher sagt
+die Datenbank am Spieltag nur „row-level security".
+
+```
+App  ──erkenner-anlegen──▶  Login + Zeile + CODE
+                                        │
+Gerät an der Bahn ──erkenner-koppeln(CODE)──▶  URL, öffentlicher Schlüssel,
+                                               erkenner_id, E-Mail, Passwort
+```
+
+### Warum es überhaupt Functions sein müssen
+
+Die Zeile in `erkenner` darf die App selbst schreiben (`erkenner_insert` in `policies.sql`).
+Den **Login** nicht: Ein Benutzer in `auth.users` entsteht nur mit dem geheimen Schlüssel, und
+der darf nicht in den Browser. `erkenner-anlegen` ist genau diese eine Ausnahme — und weil sie
+mit `service_role` arbeitet und damit jede Zeilen-Sicherheit umgeht, prüft sie die Bedingung
+von `erkenner_insert` **selbst** im Code: fest → die Anlage gehört dem Aufrufer; mobil →
+`anlage_id` bleibt leer.
+
+### `verify_jwt`
+
+| | | warum |
+|---|---|---|
+| `erkenner-anlegen` | `true` | nur ein angemeldetes Konto, und nur an seiner Anlage |
+| `erkenner-koppeln` | **`false`** | ein Gerät ohne Zugang kann sich nicht anmelden, um einen zu bekommen |
+
+Das zweite ist der heikle Teil, also steht hier, was den Code schützt: Er gilt **15 Minuten**,
+lässt sich **einmal** einlösen, die Versuche sind je Code (`code_versuche`) und je Adresse
+gedeckelt — und **jeder Fehlschlag antwortet gleich**. Eine Antwort, die „abgelaufen" von
+„kenne ich nicht" unterscheidet, verrät beim Durchprobieren, welche Codes existieren.
+
+### Das Passwort entsteht beim Einlösen
+
+Nicht beim Anlegen. Es liegt deshalb nirgends gespeichert: nicht in der Datenbank, nicht in
+der Antwort des Anlegens, nicht in einem Protokoll. Wer den Code nicht hat, hat nichts. Ein
+Gerätetausch ist derselbe Weg (neuer Code, neues Passwort); wer ein Gerät wirklich abschalten
+will, nimmt `erkenner.aktiv = false` — ohne `aktiv` darf es nicht einfügen.
+
+Zurück geht nur der **öffentliche** Schlüssel. Ein geheimer würde jede Zeilen-Sicherheit
+umgehen, und auf einem Rechner, der offen an der Bahn steht, wäre er ein Generalschlüssel im
+Schuhkasten; die Gegenstelle weist ihn zusätzlich ab (`kopplung.py`).
+
+### Bereitstellen
+
+```
+supabase functions deploy erkenner-anlegen
+supabase functions deploy erkenner-koppeln
+```
+
+`SUPABASE_URL`, `SUPABASE_ANON_KEY` und `SUPABASE_SERVICE_ROLE_KEY` setzt die Plattform
+selbst — es braucht kein eigenes Secret. Vorher müssen `schema.sql` und `policies.sql`
+eingespielt sein (Tabelle `erkenner_code`, Funktionen `erkenner_puls` und
+`erkenner_per_tag`): **erst Test-DB, dann Prod.**
+
+Die E-Mail des Geräts lautet `erkenner-<kurz>@erkenner.invalid`. `.invalid` ist dafür
+reserviert (RFC 2606) und absichtlich nicht erreichbar: Ein Geräte-Login braucht keine Post —
+bestätigt wird er beim Anlegen, und sein Passwort wird nicht „zurückgesetzt", sondern beim
+nächsten Koppeln neu vergeben.

@@ -364,6 +364,27 @@ suite('Erfassung · Einstellungen', () => {
     app.assertClean();
   });
 
+  test('Bahneinstellung: Erkennung sagt, warum sie nicht geht', async (app) => {
+    // Ein rein lokales Spiel kann die Erkennung nicht nutzen: Jeder erkannte Wurf wird mit
+    // seinem Wurf im Satz verknüpft, und diesen Verweis gibt es nur in der Datenbank.
+    // Der Abschnitt muss das SAGEN, nicht fehlen — sonst sucht man an der Bahn nach einem
+    // Schalter, den es hier nie gab. Dieser Test hält zugleich die Oberfläche der Erkennung
+    // am Leben: Sie hat vier Zustände, und drei davon brauchen eine Datenbank; der vierte
+    // ist genau dieser und damit der einzige, der sich hier überhaupt prüfen lässt.
+    const g = kleinesSpiel();
+    await starte(app, g);
+    await zurErfassung(app);
+    await app.click('[data-act="lane-settings"]');
+    const panel = app.$('.erf-settings-sheet');
+    ok(panel, 'Die Bahneinstellung ging nicht auf');
+    includes(panel.textContent, 'Erkennung', 'Der Erkennungs-Abschnitt fehlt');
+    // Kein Schalter und kein Verbinden-Knopf ohne Datenbank — sonst würde er ins Leere
+    // führen, und die Erkennung behauptete etwas, was sie nicht halten kann.
+    ok(!app.$('[data-erkmodus]'), 'Schalter ohne geteiltes Spiel');
+    ok(!app.$('[data-act="erk-verbinden"]'), 'Verbinden-Knopf ohne geteiltes Spiel');
+    app.assertClean();
+  });
+
   test('Bahneinstellung: Spiel beenden setzt alle Sätze fertig', async (app) => {
     const g = kleinesSpiel();
     await starte(app, g);

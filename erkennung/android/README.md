@@ -26,6 +26,36 @@ stillgelegt. Freihändig filmen ist kein „etwas ungenauer", sondern ein andere
 Verfahren. Die App sagt das dem Nutzer, statt es im Kleingedruckten zu
 verstecken.
 
+## Der Zugang ist schon gelöst (13.11.2026)
+
+Eine Frage, die vor der Kamera kommt: Woher weiß das Telefon, in welche Datenbank es schreiben
+soll und als wer? Von Hand fünf Werte eintippen — Projekt-URL, öffentlicher Schlüssel,
+`erkenner_id`, E-Mail, Passwort — ist auf einem Telefon noch unzumutbarer als am Rechner.
+
+Dafür gibt es **einen Code**. Der Pin Scorer legt das Gerät an („Bahneinstellung → 📱 Telefon
+als Erkenner", oder „Anlagen → Erkenner") und zeigt acht Zeichen; das Gerät tauscht sie gegen
+seinen Zugang:
+
+```python
+from kegel_cv.sinks.kopplung import einloesen
+werte = einloesen("https://<projekt>.supabase.co", "ABCD-EFGH")
+# -> {"PINS_SCORER_URL": …, "PINS_SCORER_KEY": …, "PINS_SCORER_ERKENNER": …,
+#     "PINS_SCORER_EMAIL": …, "PINS_SCORER_PASSWORT": …}
+```
+
+`kopplung.py` ist genau deshalb **reines Python ohne Fremdpaket** (`urllib`, wie der übrige
+Versand): Dasselbe muss auf dem Telefon laufen, und dort ist jedes zusätzliche Rad ein eigenes
+Problem. Die App braucht also keine zweite Fassung des Kopplungswegs, sondern nur:
+
+* einen Bildschirm, auf dem die acht Zeichen und die Projektadresse eingegeben werden
+  (`normiere` nimmt Groß/klein, Striche und Leerzeichen entgegen),
+* einen Ort für die Werte — auf dem Telefon der app-eigene Speicher, keine `.env`,
+* und `os.environ` daraus zu füllen, bevor `build_sink` läuft.
+
+Was danach noch fehlt, ist die Kamera (CameraX) und der Tafelsuche-Dialog — siehe unten. Der
+Ortsnachweis in der App („Verbinden") betrifft das Telefon nicht anders als den Bahnrechner:
+Es schreibt, die App entscheidet, ob sie annimmt.
+
 ## Was mitwandert — und was nicht
 
 Der gemessene Kern wird **nicht neu geschrieben**. Das ist keine Bequemlichkeit:

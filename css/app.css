@@ -2211,6 +2211,27 @@ button.mini-pin { cursor: pointer; }
 .anl-actions .acc-link { width: auto; margin: 0; padding: 4px 8px; }
 .anl-badge { font-size: 0.7rem; color: var(--text-dim); border: 1px solid var(--border, #2c3340); border-radius: 6px; padding: 1px 6px; white-space: nowrap; }
 
+/* Erkenner einer Anlage (views/anlagen-erkenner.js). Eine Karte je Gerät, untereinander —
+   die Zeile trägt drei Angaben (Name, Umfang, Lebenszeichen) und darunter die Knöpfe; alles
+   in eine Reihe zu legen würde auf dem Handy umbrechen, wo diese Seite benutzt wird. */
+.anl-erk-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.anl-erk-card { background: var(--surface); border: 1px solid var(--border, #2c3340); border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.anl-erk-card.is-off { opacity: 0.62; }
+.anl-erk-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.anl-erk-name { font-size: 1rem; font-weight: 700; color: var(--text); }
+.anl-erk-detail { display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--border); padding-top: 8px; }
+.anl-erk-hr { border: 0; border-top: 1px solid var(--border); margin: 8px 0 4px; width: 100%; }
+/* Die Bahn-Ankreuzliste: in eine Reihe, umbrechend — vier bis sechs Kästchen sind kein Formular. */
+.anl-erk-bahnen { display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 2px 0 4px; }
+.anl-erk-bahn { display: inline-flex; align-items: center; gap: 5px; font-size: 0.85rem; color: var(--text); }
+/* Der Code wird abgetippt und vorgelesen: groß, mit Abstand zwischen den Zeichen, und mit
+   Tabellenziffern, damit er nicht zappelt. Auswählbar — manchmal kopiert man ihn eben. */
+.anl-erk-code { margin: 4px 0; font-size: 1.5rem; font-weight: 700; letter-spacing: 0.12em; font-variant-numeric: tabular-nums; color: var(--text); user-select: all; }
+.anl-erk-code-klein { font-size: 1.1rem; }
+.anl-erk-url { font-size: 0.72rem; word-break: break-all; color: var(--text-dim); }
+/* Der Befund, der zur Reparatur auffordert: Das Gerät meldet Bahnen, die es hier nicht gibt. */
+.anl-erk-warn { margin: 0; font-size: 0.8rem; line-height: 1.45; color: #e0603a; background: var(--surface-2); border: 1px solid rgba(224, 96, 58, 0.4); border-radius: 10px; padding: 7px 9px; }
+
 /* Freischaltungs-Status + gesperrte erweiterte Funktionen */
 .anl-frei { background: var(--surface-2); border: 1px solid var(--border, #2c3340); border-radius: 12px; padding: 10px 12px; margin: 4px 0 8px; }
 .anl-frei.is-on { border-color: rgba(245,166,35,0.5); }
@@ -3314,6 +3335,25 @@ body.overlay-mode #app { max-width: 100%; margin: 0; padding: 0; background: tra
 .erf-erk-switch { display: flex; gap: 8px; }
 .erf-erk-switch .erf-btn { flex: 1; }
 .erf-erk .erf-lane-sub { margin: 0; }
+
+/* Der Ortsnachweis (erkPanelNachweis). Das Lebenszeichen steht im Kopf und darf umbrechen:
+   bei „zuletzt vor 2 Min" neben einem langen Gerätenamen wird die Zeile sonst zu eng. */
+.erf-erk-head { flex-wrap: wrap; }
+.erf-erk-puls { font-size: 0.78rem; color: var(--text-dim); white-space: nowrap; }
+.erf-erk-puls.is-on { color: var(--text); }
+/* „Verbunden" mit dem Knopf zum Lösen rechts daneben. */
+.erf-erk-verb { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 0.82rem; color: var(--text); }
+.erf-erk-verb .icon-btn { margin-left: auto; }
+/* Die Aufgabe: die Raute etwas größer als die Vorschau im Wurf-Chip — sie wird an der Bahn
+   im Stehen abgelesen, oft mit dem Telefon in der anderen Hand. */
+.erf-erk-aufgabe { display: flex; justify-content: center; padding: 4px 0; }
+.erf-erk-aufgabe .mini-raute { --mp: 30px; }
+/* Was nicht passte: dieselbe Sprache wie die Hinweisliste darunter, nur ohne Rahmen —
+   es ist ein Zwischenstand, keine Liste von Befunden. */
+.erf-erk-warn { margin: 0; font-size: 0.82rem; line-height: 1.45; color: #e0603a; }
+/* Der Kopplungscode eines frisch angelegten Telefons. */
+.erf-erk-code { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; }
+.erf-erk-code-wert { margin: 0 0 4px; font-size: 1.4rem; font-weight: 700; letter-spacing: 0.12em; font-variant-numeric: tabular-nums; color: var(--text); user-select: all; text-align: center; }
 
 /* Hinweise: was NICHT eingetragen wurde. Sie sind der Ersatz für die Vorschlagsliste —
    deshalb dürfen sie auffallen, aber den Satz nicht überdecken. */

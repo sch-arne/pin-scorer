@@ -40,17 +40,20 @@ export const AKTION = {
 // Welche Bahnnummer meint die vom Erkenner gemeldete `lane`?
 //
 // SPIEGELT pins_erkenner_bahn in supabase/policies.sql — dort entscheidet dieselbe Regel, wer
-// eine Zeile überhaupt sehen darf. Drei Fälle in dieser Reihenfolge:
+// eine Zeile überhaupt sehen darf. Vier Fälle in dieser Reihenfolge:
 //   1) Der Erkenner ist an genau eine Bahn gekoppelt -> die gilt, die Tafel ist unerheblich.
-//   2) `bahn_zuordnung` übersetzt sie: Kegel_CV liest die Bahnnummer von der Anzeigetafel;
+//   2) Sein UMFANG (`bahnen`) ist genau EINE Bahn -> dasselbe Argument: Ein Telefon auf dem
+//      Stativ vor einer Tafel liest nur sie, egal welche Nummer darauf steht.
+//   3) `bahn_zuordnung` übersetzt sie: Kegel_CV liest die Bahnnummer von der Anzeigetafel;
 //      sind dort keine Nummern kalibriert, zählt es die Tafeln von links (1…4) — auf den
 //      Bahnen 2–5 wäre dann jede Zuordnung um eins verschoben, ohne dass es auffällt.
-//   3) Sonst IST die gemeldete Zahl die Bahnnummer.
+//   4) Sonst IST die gemeldete Zahl die Bahnnummer.
 // `erkenner` ist die Zeile aus der Tabelle `erkenner` (bahn_nummer = die Nummer der
 // gekoppelten Bahn, von der App mitgelesen).
 export function bahnFuerLane(erkenner, lane) {
   if (!erkenner) return lane;
   if (erkenner.bahn_nummer != null) return erkenner.bahn_nummer;
+  if (Array.isArray(erkenner.bahnen) && erkenner.bahnen.length === 1) return erkenner.bahnen[0];
   const z = erkenner.bahn_zuordnung;
   if (z && z[String(lane)] != null) {
     const n = Number(z[String(lane)]);
@@ -63,21 +66,35 @@ export function bahnFuerLane(erkenner, lane) {
 //
 // Gebraucht wird sie für die Oberfläche — an einer Bahn ohne Kamera gibt es keinen Schalter
 // zu zeigen. Die Umkehrung ist nicht eindeutig, deshalb steht sie hier und nicht in der
-// Ansicht: Ein Erkenner ohne gekoppelte Bahn und ohne Zuordnung meldet die Bahnnummer so,
-// wie die Tafel sie zeigt — er KÖNNTE also jede Bahn der Anlage liefern. Die drei Fälle in
-// derselben Reihenfolge wie dort:
-//   1) an genau diese Bahn gekoppelt  -> eindeutig er
-//   2) seine Zuordnung nennt die Bahn -> eindeutig er
-//   3) weder noch                     -> er kommt in Frage (letzte Wahl)
+// Ansicht: Ein Erkenner ohne Umfang, ohne gekoppelte Bahn und ohne Zuordnung meldet die
+// Bahnnummer so, wie die Tafel sie zeigt — er KÖNNTE also jede Bahn der Anlage liefern.
+// Die Fälle in derselben Reihenfolge wie dort:
+//   1) an genau diese Bahn gekoppelt   -> eindeutig er
+//   2) sein Umfang nennt die Bahn      -> eindeutig er
+//   3) seine Zuordnung nennt die Bahn  -> eindeutig er
+//   4) nichts davon hinterlegt         -> er kommt in Frage (letzte Wahl)
 // Gibt es mehrere, gewinnt der eindeutigere; unter Gleichen der erste.
+//
+// EIN HINTERLEGTER UMFANG SCHLIESST AUS. Steht in `bahnen` 3 und 4, kommt dieses Gerät für
+// Bahn 5 nicht in Frage — auch nicht über Fall 4. Ohne diese Sperre fiele ein Erkenner mit
+// Umfang in die letzte Wahl und bekäme an einer Bahn einen Schalter, von der er nie etwas
+// meldet; die Datenbank gibt seine Zeilen für diese Bahn ohnehin nicht frei
+// (`pins_wurf_lesbar`), der Schalter wäre also einer ins Leere.
 export function erkennerFuerBahn(liste, bahn) {
-  const alle = Array.isArray(liste) ? liste : [];
-  const gekoppelt = alle.find((e) => e && e.bahn_nummer === bahn);
+  const alle = (Array.isArray(liste) ? liste : []).filter((e) => {
+    if (!e) return false;
+    const umfang = Array.isArray(e.bahnen) ? e.bahnen : [];
+    return !umfang.length || umfang.includes(bahn);
+  });
+  const gekoppelt = alle.find((e) => e.bahn_nummer === bahn);
   if (gekoppelt) return gekoppelt;
-  const zugeordnet = alle.find((e) => e && e.bahn_nummer == null
+  const imUmfang = alle.find((e) => e.bahn_nummer == null
+    && Array.isArray(e.bahnen) && e.bahnen.includes(bahn));
+  if (imUmfang) return imUmfang;
+  const zugeordnet = alle.find((e) => e.bahn_nummer == null
     && Object.values(e.bahn_zuordnung || {}).some((n) => Number(n) === bahn));
   if (zugeordnet) return zugeordnet;
-  return alle.find((e) => e && e.bahn_nummer == null
+  return alle.find((e) => e.bahn_nummer == null
     && !Object.keys(e.bahn_zuordnung || {}).length) || null;
 }
 

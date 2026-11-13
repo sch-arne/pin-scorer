@@ -39,9 +39,17 @@ export function erkennerAusZeile(zeile) {
     id: zeile.id,
     name: zeile.name || '',
     aktiv: zeile.aktiv !== false,
+    art: zeile.art === 'mobil' ? 'mobil' : 'fest',
     anlage_id: zeile.anlage_id || null,
     bahn_nummer: zeile.bahn && zeile.bahn.nummer != null ? zeile.bahn.nummer : null,
+    // Der UMFANG: welche Bahnen dieses Gerät liest. Zu unterscheiden von
+    // `bahn_zuordnung`, das eine gemeldete Tafelnummer nur ÜBERSETZT. Leer heißt
+    // „nicht hinterlegt" und damit das Verhalten von vorher.
+    bahnen: Array.isArray(zeile.bahnen)
+      ? zeile.bahnen.map(Number).filter(Number.isInteger).sort((a, b) => a - b)
+      : [],
     bahn_zuordnung: zeile.bahn_zuordnung || {},
+    gesehen_am: zeile.gesehen_am || null,
   };
 }
 

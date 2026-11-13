@@ -435,6 +435,91 @@ create index if not exists idx_erkenner_konto  on erkenner(konto);
 -- 2–5 wäre dann jede Zuordnung um eins verschoben, ohne dass es auffällt.
 alter table erkenner add column if not exists bahn_zuordnung jsonb not null default '{}'::jsonb;
 
+-- WELCHE Bahnen dieser Erkenner liest — der Umfang, nicht die Übersetzung.
+--
+-- Die beiden auseinanderzuhalten lohnt sich: `bahn_zuordnung` sagt, was eine
+-- gemeldete Tafelnummer BEDEUTET; `bahnen` sagt, welche Bahnen überhaupt zu
+-- diesem Gerät gehören. Eine Zeile von einer Bahn außerhalb dieser Liste ist
+-- eine Fehllesung und wird nicht sichtbar (pins_wurf_lesbar in policies.sql).
+--
+-- Leer = das Verhalten von vorher, und deshalb braucht es keinen Backfill:
+-- `bahn_id` gesetzt heißt weiterhin „genau diese eine Bahn", und ohne beides
+-- gelten alle Bahnen der Anlage. Genau EIN Eintrag wirkt wie `bahn_id`: die
+-- gemeldete Tafelnummer ist dann unerheblich (ein Telefon auf dem Stativ vor
+-- einer Tafel liest nur sie, egal was darauf steht).
+alter table erkenner add column if not exists bahnen int[] not null default '{}'::int[];
+
+-- Fest an der Anlage oder mobil mitgebracht. Technisch identisch — beide
+-- schreiben dieselben Zeilen und werden gleich zugeordnet. Der Unterschied ist
+-- die Erwartung: Ein fester Erkenner, der schweigt, ist ein Störfall; ein
+-- mobiler, der schweigt, ist meistens eingepackt.
+alter table erkenner add column if not exists art text not null default 'fest';
+do $$
+begin
+  alter table erkenner add constraint erkenner_art_chk check (art in ('fest', 'mobil'));
+exception when duplicate_object then null; end $$;
+
+-- Die Geheimnisse eines Erkenners — bewusst in einer EIGENEN Tabelle.
+--
+-- WARUM NICHT ALS SPALTEN AN `erkenner`: Dessen Lesepolicy ist weit, und das mit
+-- gutem Grund — jedes Gerät, das auf der Anlage erfasst, braucht die Stammdaten
+-- (Name, Bahnen, Übersetzung), um eine Wurfzeile überhaupt deuten zu können
+-- (`erkenner_select` in policies.sql). Zeilen-Sicherheit kennt aber keine
+-- Spalten: Ein Mitspieler, der die Stammdaten lesen darf, läse Spalten an
+-- derselben Zeile mit. Damit hätte er den Aufkleber-Code, ohne je in der Halle
+-- gewesen zu sein — und genau das soll der Code ausschließen.
+--
+--  * kopplungs_code — EINMAL-CODE statt E-Mail und Passwort in einer `.env` am
+--    Bahnrechner. Das Gerät löst ihn über die Edge-Function `erkenner-koppeln`
+--    ein und bekommt seinen Zugang genau einmal; danach ist der Code weg.
+--    Der Weg zum Gerät an der Bahn führt über Zuruf, Zettel oder
+--    Bildschirmfoto — ein Code, der 15 Minuten gilt und beim Einlösen verfällt,
+--    überlebt diesen Weg nicht als Dauergeheimnis. `code_versuche` deckelt das
+--    Durchprobieren; die Function antwortet bei jedem Fehlschlag gleich, damit
+--    sie nicht verrät, ob ein Code existiert.
+--  * tag_code — das Geheimnis eines NFC-/QR-Aufklebers an der Bahn (Route
+--    `#/erkenner?code=…`), die Abkürzung für den Ortsnachweis. Anders als der
+--    Kopplungscode bleibt er stehen; er klebt dort. Und er ist nur so viel wert
+--    wie ein Aufkleber: austauschbar, nicht geheim.
+create table if not exists erkenner_code (
+  erkenner_id      uuid primary key references erkenner(id) on delete cascade,
+  kopplungs_code   text,
+  code_gueltig_bis timestamptz,
+  code_versuche    int not null default 0,
+  tag_code         text,
+  erstellt_am      timestamptz not null default now()
+);
+create unique index if not exists idx_erkenner_kopplungs_code
+  on erkenner_code (kopplungs_code) where kopplungs_code is not null;
+create unique index if not exists idx_erkenner_tag_code
+  on erkenner_code (tag_code) where tag_code is not null;
+
+-- --- Lebenszeichen ----------------------------------------------------------
+-- `gesehen_am` hat bis hierher niemand geschrieben, und damit konnte die App den
+-- wichtigsten Satz nicht sagen: „der Erkenner läuft" oder „er schweigt seit drei
+-- Stunden". Ohne ihn ist jede Fehlersuche am Spieltag ein Ratespiel zwischen
+-- „kein Erkenner eingetragen", „Kegel_CV läuft nicht" und „Kamera zeigt woanders
+-- hin".
+--
+-- security definer, weil der Login des Erkenners `erkenner` NICHT ändern darf
+-- (policies.sql: er darf genau einfügen, sonst nichts). Der Trigger ist der
+-- einzige Weg, auf dem seine eigene Zeile von ihm erfährt.
+--
+-- Die Bedingung am Ende hält die Spalte monoton: Ein nachgelieferter Wurf aus dem
+-- Puffer trägt seine ALTE Zeit (QueuedSink in erkennung/), und der darf das
+-- Lebenszeichen nicht zurückdrehen.
+create or replace function pins_erkenner_gesehen()
+returns trigger language plpgsql security definer
+set search_path = public as $$
+begin
+  update erkenner
+     set gesehen_am = new.recorded_at
+   where id = new.erkenner_id
+     and (gesehen_am is null or gesehen_am < new.recorded_at);
+  return null;
+end;
+$$;
+
 -- Mehrere Spiele gleichzeitig auf einer Anlage sind vorgesehen: Nichts bindet
 -- eine Anlage an ein Spiel, und `spiel_id` steht je ZEILE. Eine Kamera, die alle
 -- vier Tafeln sieht, versorgt also ein Spiel auf Bahn 2+3 und ein zweites auf
@@ -486,6 +571,17 @@ create index if not exists idx_erkannter_wurf_block on erkannter_wurf (satz_bloc
 create unique index if not exists idx_erkannter_wurf_stelle
   on erkannter_wurf (satz_block_id, wurf_index)
   where satz_block_id is not null;
+
+-- Für `erkenner_puls` (policies.sql): die letzten Zeilen eines Erkenners, egal
+-- ob zugeordnet. Der partielle Index oben hilft dafür nicht — er lässt genau
+-- die Zeilen weg, die ein laufendes Spiel schon übernommen hat, und die sind
+-- das beste Lebenszeichen.
+create index if not exists idx_erkannter_wurf_puls
+  on erkannter_wurf (erkenner_id, recorded_at desc);
+
+drop trigger if exists trg_erkannter_wurf_gesehen on erkannter_wurf;
+create trigger trg_erkannter_wurf_gesehen after insert on erkannter_wurf
+  for each row execute function pins_erkenner_gesehen();
 
 -- Realtime: die App bekommt neue Würfe, während gespielt wird.
 -- Gleiche Form wie oben — `duplicate_object` heißt: steht schon in der Publikation.

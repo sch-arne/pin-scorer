@@ -1,6 +1,9 @@
 # Plan: automatische Wurfbild-Erkennung an die App andocken
 
-Stand: 12.11.2026 · Status: vollständig gebaut und gegen die Test-Datenbank gefahren; die Wurfnummer der Tafel bestimmt den Platz
+Stand: 13.11.2026 · Status: Erkennung läuft und ist gegen die Test-Datenbank gefahren. Die
+Anbindung (fest an der Anlage / mobil, Ortsnachweis, Kopplung per Code) ist gebaut — Abschnitt
+9 —, aber **noch nicht eingespielt**: `schema.sql`, `policies.sql` und die beiden Edge
+Functions fehlen auf der Test-DB.
 
 > ## Was seit dem 01.09. daraus geworden ist
 >
@@ -305,3 +308,138 @@ Nachgewiesen gegen die Test-Datenbank mit dem Mitschnitt vom 08.09. (23 Würfe, 
 Tafelnummer absichtlich weggelassen): **17 von 17 gelesenen Nummern sitzen auf ihrem
 eigenen Platz**, die drei ohne Nummer am nächsten freien, vier von der Erfassung abgelehnt
 (mit dem richtigen Grund), vier offene Plätze als `? ✎` — und sie überleben das Neuladen.
+
+## 9. Fest an der Anlage und mobil — und erst verbinden, dann starten (13.11.2026)
+
+Bis hierher war die Erkennung gebaut, aber der Weg zu ihr war eine Werkstatt-Angelegenheit:
+Ein Erkenner entstand nur im SQL-Editor plus `tools/erkenner-eintragen.py`, und stand in der
+Erfassung „kein Erkenner eingetragen", wusste niemand, ob keiner existiert, keiner läuft oder
+die Bahnzuordnung danebenliegt. Es gibt jetzt **zwei Arten**, beide in der App bedienbar:
+
+| | fest | mobil |
+|---|---|---|
+| gehört | der Anlage (`anlage_id`) | mir (`besitzer`, `anlage_id` leer) |
+| Umfang | eine oder mehrere Bahnen (`bahnen`) | die eine Bahn, vor der es steht |
+| wer sieht die Würfe | wer auf der Anlage erfasst (`pins_wurf_lesbar`) | nur sein Verwalter |
+| angelegt in | Anlagen → Erkenner | Bahneinstellung → „📱 Telefon als Erkenner" |
+
+Ein mobiler Erkenner hängt bewusst an **keiner** Anlage: Ein Telefon wandert, auch in fremde
+Hallen, und `erkenner_insert` erlaubt eine fremde Anlage ohnehin nicht. Technisch sind beide
+identisch — dieselben Zeilen, dieselbe Zuordnung. Der Unterschied ist, wie sie gefunden
+werden, und die Erwartung: Ein festes Gerät, das schweigt, ist ein Störfall; ein mobiles ist
+dann meistens eingepackt.
+
+### Der Ortsnachweis — die eigentliche Neuerung
+
+Ein Erkenner hat keinen Ein- und keinen Ausgang; niemand kann an ihm etwas drücken. Also
+beweist man vor dem Start, dass man an der Bahn steht: **Die App gibt ein zufälliges
+Kegelbild vor** (3–6 Kegel), wer vor Ort ist stellt es am Bedienpult — oder wirft einmal —
+und die Kamera meldet es zurück (`js/logic/erkenner-freigabe.js`, 14 Tests).
+
+Das war die Idee des Nutzers und sie ist besser als die erste Fassung („wirf einmal"): Ein
+Wurf ist ein Lebenszeichen, ein **vorgegebenes** Bild ist eine Challenge. Und sie prüft drei
+Dinge in einem Zug statt einem:
+
+1. jemand ist tatsächlich vor Ort,
+2. das Gerät läuft überhaupt,
+3. **die Bahnzuordnung stimmt** — der Fehler, der am Spieltag nicht zu finden ist. Zählt
+   Kegel_CV die Tafeln von links, sitzt auf den Bahnen 2–5 jede Zuordnung um eins daneben,
+   und auffallen würde es sonst erst beim Vergleich der Ergebnisse, also nach dem Spiel.
+
+| Was zurückkommt | Befund | Folge |
+|---|---|---|
+| das vorgegebene Bild (als gefallene **oder** stehende Kegel) | `treffer` | verbunden, Bahnzuordnung bestätigt |
+| nur die Anzahl passt (`pins` leer) | `anzahl` | verbunden, schwächer |
+| eine andere Zeile DIESER Bahn | `andere` | „Trotzdem verbinden" wird angeboten |
+| eine Zeile einer anderen Bahn | `fremde-bahn` | zählt nicht — genau das ist das Fehlerbild |
+| etwas von vor dem Stellen | `zu-frueh` | zählt nicht (Einspielwürfe liegen dort ohnehin) |
+| nichts | — | „Läuft Kegel_CV? Zeigt die Kamera auf diese Tafel?" |
+
+**Beide Richtungen werden angenommen**, weil beide Seiten dasselbe Bild von zwei Seiten
+beschreiben: Die Aufgabe nennt die Kegel, die STEHEN sollen (so stellt man sie am Pult), der
+Erkenner meldet die GEFALLENEN. Ohne diese Umrechnung passte kein ehrlicher Nachweis.
+
+**Die Verbindung gilt je ERKENNER, nicht je Bahn** — Entscheidung des Nutzers, und sie ist
+richtig: Wer vor Ort steht, steht vor der ganzen Anlage. Ein Nachweis an Bahn 3 verbindet das
+Gerät auch für Bahn 4; das Panel zeigt dann „geprüft an Bahn 3", denn getestet ist die
+Zuordnung nur dort. Wer später einen Verdacht hat, löst die Verbindung und weist an einer
+anderen Bahn neu nach.
+
+**Was der Nachweis NICHT ist: ein Schloss.** Gesperrt wird weiter in der Datenbank —
+`pins_wurf_lesbar` gibt die Zeilen einer Bahn nur frei, wenn sie zu einem laufenden Spiel
+gehört, in dem ich Mitglied bin. Der Nachweis FÜHRT. Das war eine bewusste Wahl: Ein echtes
+Schloss hätte die Rechteregeln angefasst, die gerade erst gegen die Test-DB gemessen wurden.
+
+**Die Abkürzung:** ein NFC- oder QR-Aufkleber an der Bahn (`#/erkenner?code=…`,
+`js/views/erkenner-tag.js`). Nützlich, wenn vor dem ersten Wurf gestartet werden soll. Web
+NFC (`NDEFReader`) kommt dabei NICHT vor und muss es nicht: Es gibt es nur in Chrome auf
+Android, während ein NFC-Aufkleber, auf dem eine URL steht, von iPhone und Android von selbst
+geöffnet wird — derselbe Aufkleber funktioniert als QR-Code. Seine Grenze ist, dass sein
+Geheimnis statisch ist; deshalb ist er die Abkürzung und nicht der Hauptweg, und deshalb
+merkt sich die App, auf welchem Weg eine Verbindung entstanden ist.
+
+### Was offen blieb, weil es gemessen werden muss
+
+**Ob ein am Bedienpult GESTELLTES Kegelbild überhaupt eine Zeile erzeugt, ist nicht
+gemessen.** Kegel_CV bucht einen Wurf erst nach einem vollständigen Grün-Zyklus
+(`GREEN_ON → GREEN_OFF → Analyse → THROW_CONFIRMED`,
+`erkennung/src/kegel_cv/detection/state_machine.py`); ob das Stellen diesen Zyklus auslöst,
+entscheidet die Bahnsteuerung. Der Nachweis ist deshalb so gebaut, dass er in beiden Fällen
+trägt — trifft das Bild, ist die Zuordnung mitbewiesen; kommt irgendeine Zeile, ist wenigstens
+das Lebenszeichen da; kommt keine, sagt der Text, dass ein Wurf der sichere Weg ist. **Das
+Ergebnis der ersten Messung an der Bahn gehört hierher.**
+
+### Die Kopplung: ein Code statt fünf Werte in einer `.env`
+
+Bisher wurden Projekt-URL, öffentlicher Schlüssel, `erkenner_id`, E-Mail und Passwort von Hand
+in `erkennung/.env` geschrieben. Drei davon sind uuids beziehungsweise Schlüssel, und passt
+einer nicht zum anderen, sagt die Datenbank nur „row-level security".
+
+Jetzt legt die App den Erkenner an — Login inklusive — und zeigt einen **Einmal-Code**:
+
+```
+python tools/erkenner-koppeln.py ABCD-EFGH --url https://<projekt>.supabase.co
+```
+
+Die Adresse muss mit, weil der Code nicht sagt, zu welchem Projekt er gehört; die App zeigt
+den vollständigen Aufruf samt Adresse ihrer eigenen Konfiguration an. Zwei Edge Functions
+stecken dahinter (`supabase/functions/erkenner-anlegen`, `…/erkenner-koppeln`), und zwei
+Eigenschaften lohnen die Notiz:
+
+* **Das Passwort entsteht beim EINLÖSEN, nicht beim Anlegen.** Es liegt deshalb nirgends
+  gespeichert — nicht in der Datenbank, nicht in der Antwort des Anlegens. Wer den Code nicht
+  hat, hat nichts.
+* **`erkenner-koppeln` läuft mit `verify_jwt = false`, und das ist notwendig:** Ein Gerät ohne
+  Zugang kann sich nicht anmelden, um einen zu bekommen. Der Code ist die Berechtigung — 15
+  Minuten, einmal einlösbar, gedeckelte Versuche, und bei jedem Fehlschlag dieselbe Antwort
+  (eine, die „abgelaufen" von „kenne ich nicht" unterscheidet, verrät beim Durchprobieren,
+  welche Codes existieren).
+
+### Ein Leck, bevor es eines wurde
+
+Die Codes liegen in einer **eigenen Tabelle** `erkenner_code`, nicht als Spalten an
+`erkenner`. Der Grund fiel beim Schreiben der Policies auf: `erkenner_select` lässt auch
+Mitspieler auf der Anlage die Stammdaten lesen — sie brauchen sie, um eine Wurfzeile überhaupt
+zu deuten —, und Zeilen-Sicherheit kennt **keine Spalten**. Als Spalte an `erkenner` hätte
+jeder Mitspieler den Aufkleber-Code mitgelesen, ohne je in der Halle gewesen zu sein. Genau
+das soll der Aufkleber ausschließen.
+
+### Keine Migration
+
+Entgegen der ersten Planung braucht es **keine** nummerierte Migration: `bahnen = '{}'`
+bedeutet genau das Verhalten von vorher, es ist also kein Altbestand umzubauen. Die neuen
+Spalten stehen deshalb in `schema.sql` (so wurde `bahn_zuordnung` eingeführt), der Trigger für
+`gesehen_am` und die RPCs in `schema.sql`/`policies.sql`. Beide Dateien bleiben idempotent und
+werden wie immer komplett eingespielt — **erst Test-DB, dann Prod.**
+
+### Dazugekommen
+
+| Stück | Datei | Prüfung |
+|---|---|---|
+| Ortsnachweis (Aufgabe erzeugen, Zeile prüfen) | `js/logic/erkenner-freigabe.js` | 14 Unit-Tests |
+| Umfang `bahnen` in der Übersetzung | `js/logic/erkennung-zuordnung.js` | 12 Unit-Tests |
+| Erkenner-Verwaltung | `js/views/anlagen-erkenner.js` | offen: gegen die Test-DB |
+| Vier Zustände in der Bahneinstellung | `js/views/spiel-laufend.js` | 1 E2E (der lokale Fall) |
+| Aufkleber-Route | `js/views/erkenner-tag.js` | Route und View geprüft, RPC offen |
+| Kopplung am Bahnrechner | `erkennung/src/kegel_cv/sinks/kopplung.py` | 22 Unit-Tests |
+| Lebenszeichen | Trigger + `erkenner_puls` | offen: gegen die Test-DB |

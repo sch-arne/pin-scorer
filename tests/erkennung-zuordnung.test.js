@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ordneEvent, bahnFuerLane, bahnBelegung, AKTION, MAX_LUECKE } from '../js/logic/erkennung-zuordnung.js';
+import {
+  ordneEvent, bahnFuerLane, erkennerFuerBahn, bahnBelegung, AKTION, MAX_LUECKE,
+} from '../js/logic/erkennung-zuordnung.js';
 import { teilsatzRanges } from '../js/logic/teilsaetze.js';
 import { volleKranz, abraeumScan, isAbraeumMode } from '../js/logic/abraeumen.js';
 import { readFileSync } from 'node:fs';
@@ -51,6 +53,51 @@ test('Bahnübersetzung: Tafelposition 1…4 wird auf die echten Bahnen 2–5 gez
   // Übersetzung wäre JEDE Zuordnung um eins verschoben, ohne dass es auffällt.
   const e = { bahn_zuordnung: { 1: 2, 2: 3, 3: 4, 4: 5 } };
   assert.deepEqual([1, 2, 3, 4].map((l) => bahnFuerLane(e, l)), [2, 3, 4, 5]);
+});
+
+test('Bahnübersetzung: ein Umfang von genau einer Bahn schlägt die Tafel', () => {
+  // Dasselbe Argument wie bei der gekoppelten Bahn: Ein Telefon auf dem Stativ vor EINER
+  // Tafel liest nur sie. Welche Nummer es dort abliest, ändert daran nichts — und bei einem
+  // mobilen Gerät ist das der häufigste Fall, weil die Tafel oft gar keine Nummer zeigt.
+  assert.equal(bahnFuerLane({ bahnen: [5], bahn_zuordnung: { 1: 2 } }, 1), 5);
+  // Zwei Bahnen im Umfang sind dagegen nicht eindeutig — dann zählt die Übersetzung.
+  assert.equal(bahnFuerLane({ bahnen: [4, 5], bahn_zuordnung: { 1: 4 } }, 1), 4);
+  assert.equal(bahnFuerLane({ bahnen: [4, 5], bahn_zuordnung: {} }, 5), 5);
+});
+
+test('SPIEGEL: dieselbe Reihenfolge wie pins_erkenner_bahn in policies.sql', () => {
+  // Liefen die beiden auseinander, wäre die Folge „Zeile nicht sichtbar" — die Datenbank
+  // gäbe eine Zeile für eine andere Bahn frei als die, der die App sie zuordnet. Deshalb
+  // hier der Fall, in dem sich alle vier Regeln widersprechen: gekoppelte Bahn gewinnt.
+  const e = { bahn_nummer: 2, bahnen: [7], bahn_zuordnung: { 1: 9 } };
+  assert.equal(bahnFuerLane(e, 1), 2);
+});
+
+// ── Welcher Erkenner liest eine Bahn? ────────────────────────────────────────
+
+test('Erkenner je Bahn: der Umfang entscheidet, und er schließt aus', () => {
+  // Ohne die Sperre bekäme ein Erkenner mit Umfang 3+4 auch an Bahn 5 einen Schalter —
+  // einen ins Leere, denn die Datenbank gibt seine Zeilen für Bahn 5 nicht frei.
+  const liste = [{ id: 'a', bahn_nummer: null, bahnen: [3, 4], bahn_zuordnung: {} }];
+  assert.equal(erkennerFuerBahn(liste, 3).id, 'a');
+  assert.equal(erkennerFuerBahn(liste, 4).id, 'a');
+  assert.equal(erkennerFuerBahn(liste, 5), null);
+});
+
+test('Erkenner je Bahn: ohne Umfang und ohne Zuordnung kommt er überall in Frage', () => {
+  // Der Normalfall einer Kamera, die alle vier Tafeln sieht und deren Nummern kalibriert
+  // sind: Sie meldet die echte Bahnnummer, also kann sie jede Bahn liefern.
+  const liste = [{ id: 'a', bahn_nummer: null, bahnen: [], bahn_zuordnung: {} }];
+  assert.equal(erkennerFuerBahn(liste, 5).id, 'a');
+});
+
+test('Erkenner je Bahn: der eindeutigere gewinnt', () => {
+  const liste = [
+    { id: 'alle', bahn_nummer: null, bahnen: [], bahn_zuordnung: {} },
+    { id: 'eine', bahn_nummer: 3, bahnen: [], bahn_zuordnung: {} },
+  ];
+  assert.equal(erkennerFuerBahn(liste, 3).id, 'eine');
+  assert.equal(erkennerFuerBahn(liste, 4).id, 'alle');
 });
 
 // ── Der Normalfall ───────────────────────────────────────────────────────────

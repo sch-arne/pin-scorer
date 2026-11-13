@@ -1571,12 +1571,19 @@ $$;
 grant execute on function pins_erkenner_verwalter(uuid) to authenticated;
 
 -- Helfer: Welche BAHNNUMMER meint eine gemeldete `lane` dieses Erkenners?
--- Drei Fälle, in dieser Reihenfolge:
+-- Vier Fälle, in dieser Reihenfolge:
 --   1) Der Erkenner ist an genau eine Bahn gekoppelt (bahn_id) — dann gilt die,
 --      und was auf der Tafel steht, ist unerheblich.
---   2) `bahn_zuordnung` übersetzt sie ({"1":2,...}) — für Tafeln ohne
+--   2) Sein Umfang (`bahnen`) ist genau EINE Bahn — dasselbe Argument: Ein
+--      Telefon auf dem Stativ vor einer Tafel liest nur sie. Was es dort als
+--      Bahnnummer liest, ändert daran nichts.
+--   3) `bahn_zuordnung` übersetzt sie ({"1":2,...}) — für Tafeln ohne
 --      kalibrierte Bahnnummern, die Kegel_CV von links durchzählt.
---   3) Sonst IST die gemeldete Zahl die Bahnnummer.
+--   4) Sonst IST die gemeldete Zahl die Bahnnummer.
+--
+-- SPIEGELT `bahnFuerLane` in js/logic/erkennung-zuordnung.js. Liefen die beiden
+-- auseinander, wäre die Folge „Zeile nicht sichtbar", nie „Wurf falsch
+-- zugeordnet" — zugeordnet wird allein in der App.
 create or replace function pins_erkenner_bahn(p_erkenner uuid, p_lane int)
 returns int
 language sql security definer stable
@@ -1584,6 +1591,8 @@ set search_path = public as $$
   select coalesce(
     (select b.nummer from erkenner e join bahn b on b.id = e.bahn_id
       where e.id = p_erkenner),
+    (select e.bahnen[1] from erkenner e
+      where e.id = p_erkenner and array_length(e.bahnen, 1) = 1),
     (select (e.bahn_zuordnung ->> p_lane::text)::int from erkenner e
       where e.id = p_erkenner and (e.bahn_zuordnung ->> p_lane::text) ~ '^[0-9]+$'),
     p_lane
@@ -1658,12 +1667,93 @@ set search_path = public as $$
        -- ankommt, ist 'beendet' -- ein fertiges Spiel darf keine Wuerfe mehr aufnehmen.
        and s.status in ('setup', 'laufend')
        and pins_ist_mitglied(s.id)
+       -- Umfang des Erkenners: Eine Zeile von einer Bahn, die gar nicht zu
+       -- diesem Gerät gehört, ist eine Fehllesung der Tafelnummer und kein
+       -- Wurf. Leeres `bahnen` = kein Umfang hinterlegt, dann wie bisher.
+       and (e.bahnen = '{}'::int[]
+            or pins_erkenner_bahn(p_erkenner, p_lane) = any (e.bahnen))
        and pins_erkenner_bahn(p_erkenner, p_lane)
              = any (coalesce(pins_spiel_bahnen(s.id), '{}'::int[]))
   );
 $$;
 
 grant execute on function pins_wurf_lesbar(uuid, int) to authenticated;
+
+-- Lebenszeichen eines Erkenners — OHNE Wurfdaten.
+--
+-- Wozu eine eigene Funktion: Die Anlagen-Ansicht will „läuft / schweigt seit
+-- drei Stunden" zeigen, und zwar ohne laufendes Spiel. `erkannter_wurf` liegt
+-- aber hinter `pins_wurf_lesbar`, und das verlangt genau so ein Spiel. Ohne
+-- diesen Weg sähe der Besitzer einer Anlage den Zustand seiner eigenen Geräte
+-- nur, während er selbst spielt.
+--
+-- Herausgegeben werden deshalb nur drei Dinge: wann zuletzt etwas kam, von
+-- welchen Bahnen in der letzten Stunde, und wie viele Zeilen das waren. Kein
+-- Kegelbild, kein Tafelbild, keine Zuordnung — nichts, was über ein fremdes
+-- Spiel etwas verrät.
+--
+-- `bahnen_zuletzt` ist das Mittel gegen den Fehler, der am Spieltag nicht zu
+-- finden ist: Steht dort 1,2,3,4, während die Anlage die Bahnen 2–5 hat, fehlt
+-- `bahn_zuordnung`.
+--
+-- Die Sichtbarkeitsregel ist dieselbe wie bei `erkenner_select`: der Verwalter,
+-- oder wer auf dieser Anlage gerade ein nicht beendetes Spiel erfasst.
+create or replace function erkenner_puls(p_ids uuid[])
+returns table (id uuid, gesehen_am timestamptz, bahnen_zuletzt int[], zeilen_1h int)
+language sql security definer stable
+set search_path = public as $$
+  select e.id,
+         e.gesehen_am,
+         (select array_agg(x order by x)
+            from (select distinct pins_erkenner_bahn(e.id, w.lane) as x
+                    from erkannter_wurf w
+                   where w.erkenner_id = e.id
+                     and w.recorded_at > now() - interval '1 hour') t),
+         (select count(*)::int from erkannter_wurf w
+           where w.erkenner_id = e.id
+             and w.recorded_at > now() - interval '1 hour')
+    from erkenner e
+   where e.id = any (p_ids)
+     and (pins_erkenner_verwalter(e.id)
+          or exists (select 1 from spiel s
+                      where s.anlage_id = e.anlage_id
+                        and s.status in ('setup', 'laufend')
+                        and pins_ist_mitglied(s.id)));
+$$;
+
+grant execute on function erkenner_puls(uuid[]) to authenticated;
+
+-- Welcher Erkenner klebt hinter diesem Aufkleber-Code?
+--
+-- Der Aufkleber an der Bahn ist die ABKÜRZUNG für den Ortsnachweis: antippen (NFC) oder
+-- scannen (QR), statt ein Kegelbild zu stellen. Nützlich, wenn vor dem ersten Wurf gestartet
+-- werden soll — etwa fürs Overlay.
+--
+-- WARUM EINE EIGENE FUNKTION UND KEIN SELECT: `erkenner_code` darf nur der Verwalter lesen
+-- (sonst läse jeder Mitspieler den Aufkleber-Code aus der Ferne, und genau das soll der Code
+-- ausschließen). Wer vor dem Aufkleber steht, ist aber meist NICHT der Verwalter, sondern
+-- der Erfasser des Abends. Hier ist der Besitz des Codes die Berechtigung — mehr gibt die
+-- Funktion auch nicht heraus als das, was auf dem Aufkleber sowieso stehen könnte: welches
+-- Gerät das ist.
+--
+-- Was sie bewusst NICHT tut: etwas ändern. Sie schaltet nichts scharf und gibt kein
+-- Leserecht auf Würfe — das bleibt bei `pins_wurf_lesbar`. Der Nachweis FÜHRT, er sperrt
+-- nicht (siehe js/logic/erkenner-freigabe.js). Deshalb ist auch Durchprobieren hier wenig
+-- wert: Der Gewinn wäre, einen Erkenner zu kennen, dessen Würfe man ohne Spiel an seiner
+-- Bahn trotzdem nicht sieht.
+create or replace function erkenner_per_tag(p_code text)
+returns table (id uuid, name text, art text, anlage_id uuid, bahnen int[])
+language sql security definer stable
+set search_path = public as $$
+  select e.id, e.name, e.art, e.anlage_id, e.bahnen
+    from erkenner_code c
+    join erkenner e on e.id = c.erkenner_id
+   where c.tag_code is not null
+     and c.tag_code = upper(regexp_replace(coalesce(p_code, ''), '[^A-Za-z0-9]', '', 'g'))
+     and e.aktiv;
+$$;
+
+grant execute on function erkenner_per_tag(text) to authenticated;
 
 -- --- erkenner ---------------------------------------------------------------
 -- Lesen: der Verwalter, der Erkenner selbst (er prüft beim Start seine eigene
@@ -1703,6 +1793,36 @@ create policy erkenner_update on erkenner for update
 drop policy if exists erkenner_delete on erkenner;
 create policy erkenner_delete on erkenner for delete
   using (besitzer = auth.uid());
+
+-- --- erkenner_code ----------------------------------------------------------
+-- NUR der Verwalter, in jede Richtung. Das ist der ganze Zweck der eigenen
+-- Tabelle: `erkenner_select` lässt auch Mitspieler auf der Anlage die
+-- Stammdaten lesen, und Zeilen-Sicherheit kennt keine Spalten — als Spalte an
+-- `erkenner` hätte jeder Mitspieler den Aufkleber-Code mitgelesen, ohne je in
+-- der Halle gewesen zu sein.
+--
+-- Der Erkenner selbst (`erkenner.konto`) steht hier bewusst NICHT: Er löst
+-- seinen Code über die Edge-Function ein, die mit `service_role` arbeitet. Ein
+-- Gerät an der Bahn braucht kein Leserecht auf Codes — auch nicht auf seinen
+-- eigenen.
+alter table erkenner_code enable row level security;
+
+drop policy if exists erkenner_code_select on erkenner_code;
+create policy erkenner_code_select on erkenner_code for select
+  using (pins_erkenner_verwalter(erkenner_id));
+
+drop policy if exists erkenner_code_insert on erkenner_code;
+create policy erkenner_code_insert on erkenner_code for insert
+  with check (pins_erkenner_verwalter(erkenner_id));
+
+drop policy if exists erkenner_code_update on erkenner_code;
+create policy erkenner_code_update on erkenner_code for update
+  using (pins_erkenner_verwalter(erkenner_id))
+  with check (pins_erkenner_verwalter(erkenner_id));
+
+drop policy if exists erkenner_code_delete on erkenner_code;
+create policy erkenner_code_delete on erkenner_code for delete
+  using (pins_erkenner_verwalter(erkenner_id));
 
 -- --- erkannter_wurf ---------------------------------------------------------
 -- EINFÜGEN: nur der Login des Erkenners, nur für seine eigene erkenner_id, nur
