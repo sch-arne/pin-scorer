@@ -2938,6 +2938,10 @@ body.overlay-mode #app { max-width: 100%; margin: 0; padding: 0; background: tra
   --bm-betont: #ffffff;
   --bm-gold: #f5a623;
   --bm-dim: #9aa4b4;
+  /* Vorzeichen der Holzdifferenz. Nicht nur Farbe traegt die Auskunft -- das + bzw. das
+     Minuszeichen steht immer davor, sonst waere die Zeile fuer Rotgruenblinde stumm. */
+  --bm-gut: #4ade80;
+  --bm-schlecht: #f87171;
   --bm-linie: rgba(255, 255, 255, 0.06);
   --bm-live: rgba(255, 255, 255, 0.07);
   --bm-schatten: 0 6px 22px rgba(0, 0, 0, 0.35);
@@ -2959,6 +2963,9 @@ body.overlay-mode #app { max-width: 100%; margin: 0; padding: 0; background: tra
   --bm-betont: #000000;
   --bm-gold: #7b3f00;
   --bm-dim: #596373;
+  /* Auf Weiss brauchen beide mehr Tiefe, sonst verschwinden sie im hellen Saal. */
+  --bm-gut: #15803d;
+  --bm-schlecht: #b91c1c;
   --bm-linie: rgba(0, 0, 0, 0.09);
   --bm-live: rgba(0, 0, 0, 0.05);
   --bm-schatten: 0 4px 16px rgba(20, 30, 50, 0.12);
@@ -2975,13 +2982,26 @@ body.overlay-mode #app { max-width: 100%; margin: 0; padding: 0; background: tra
 /* Fußleiste: links das Datum, rechts der Spielort. Ruhig am Rand — sie beantwortet die
    Frage „welches Spiel ist das?", ohne der Tafel Platz zu nehmen. */
 .bm-fuss {
-  flex: 0 0 auto; display: grid; grid-template-columns: 1fr auto 1fr; align-items: baseline;
+  flex: 0 0 auto; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
   gap: 16px; padding: 0 8px; font-size: 24px; font-weight: 600; color: var(--bm-dim);
 }
 .bm-fuss-r { text-align: right; }
 /* Der Hinweis vor dem ersten Wurf sitzt in der Mitte DIESER Leiste — er bekommt keine eigene
    Zeile, sonst ruckte die ganze Tafel, sobald er verschwindet. */
 .bm-fuss-m { font-weight: 500; font-style: italic; text-align: center; }
+
+/* Holzdifferenz, mittig zwischen den beiden Gesamtsummen der Tabellen. Die Zahl steht nur
+   einmal da; die Vorzeichen links und rechts stehen jeweils ueber der Tabelle ihrer
+   Mannschaft. Deshalb traegt das VORZEICHEN die Farbe, nicht die Zahl.
+   `tabular-nums`, damit die Zeile beim Hochzaehlen nicht zuckt. */
+.bm-holzdiff {
+  display: inline-flex; align-items: baseline; gap: 14px; font-style: normal;
+  font-variant-numeric: tabular-nums; line-height: 1;
+}
+.bm-hd-n { font-size: 40px; font-weight: 900; color: var(--bm-betont); }
+.bm-hd-vz { font-size: 44px; font-weight: 900; color: var(--bm-dim); }
+.bm-hd-vz.is-plus { color: var(--bm-gut); }
+.bm-hd-vz.is-minus { color: var(--bm-schlecht); }
 
 /* Kopfband: außen Logo + Mannschaftsname, in der Mitte der Spielstand. */
 .bm-head {

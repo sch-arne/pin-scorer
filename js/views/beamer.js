@@ -388,6 +388,35 @@ function kopf(teams, pHome, pAway, wertung) {
     </header>`;
 }
 
+// Die Holzdifferenz, mittig unter den beiden Gesamtsummen der Tabellen -- also genau
+// zwischen ihnen, eine Zeile tiefer. Die Frage im Saal ist „wie viele Holz fehlen uns?",
+// und die soll niemand aus zwei vierstelligen Zahlen im Kopf ausrechnen muessen.
+//
+// Die ZAHL steht nur EINMAL da; getragen wird die Auskunft von den Vorzeichen links und
+// rechts, die ueber den Tabellen der jeweiligen Mannschaft stehen: Wer vorn liegt sieht
+// sein gruenes Plus auf seiner Seite, wer hinten liegt sein rotes Minus. Zweimal dieselbe
+// Zahl mit verschiedenem Vorzeichen waere dieselbe Auskunft doppelt.
+//
+// Echte Zeichen (U+2212 Minus, U+00B1 Plusminus), nicht Bindestrich: auf der Leinwand ist
+// der Bindestrich bei dieser Schriftgroesse kaum vom Trennstrich zu unterscheiden.
+//
+// `heim` ist Heim-Holz minus Gast-Holz. Null heisst Gleichstand: beide Seiten bekommen ein
+// graues ±, damit die Zeile nicht ploetzlich die Farbe wechselt oder verschwindet.
+export function holzDiffHtml(heim) {
+  const vz = (positiv) => (heim === 0
+    ? '<b class="bm-hd-vz">±</b>'
+    : `<b class="bm-hd-vz ${positiv ? 'is-plus">+' : 'is-minus">−'}</b>`);
+  // Ohne Beschriftung: Der Platz direkt unter den beiden Gesamtsummen sagt schon, worum es
+  // geht, und die Zahl soll genau zwischen ihnen stehen -- eine Beschriftung daneben schoebe
+  // sie aus der Mitte, eine darunter kostete die Tabellen Hoehe.
+  return `
+    <span class="bm-holzdiff">
+      ${vz(heim > 0)}
+      <span class="bm-hd-n">${Math.abs(heim)}</span>
+      ${vz(heim < 0)}
+    </span>`;
+}
+
 // Datum des Wettkampfs, deutsch und zweistellig (16.09.2026) — wie im Mannschaftsbericht.
 // Auf der Leinwand liest sich das ruhiger als das kurze „16.9.2026".
 function datumText(iso) {
@@ -404,14 +433,16 @@ function datumText(iso) {
 // In der Mitte steht der Hinweis, solange noch nichts geworfen wurde. Er hat bewusst KEINE
 // eigene Zeile: als eigener Absatz verschwand er mit dem ersten Wurf, und in dem Moment wuchsen
 // alle Tabellenzeilen um ein paar Pixel — die Tafel ruckte, während gerade jemand hinsah.
-function fussLeiste(wettkampf, hinweis) {
+function fussLeiste(wettkampf, hinweis, diffHtml) {
   const datum = datumText(wettkampf && wettkampf.datum);
   const ort = ((wettkampf && wettkampf.anlageName) || '').trim();
-  if (!datum && !ort && !hinweis) return '';
+  if (!datum && !ort && !hinweis && !diffHtml) return '';
+  // Mitte: vor dem ersten Wurf der Hinweis, danach die Holzdifferenz. Die beiden schliessen
+  // einander aus und teilen sich deshalb denselben Platz -- so bleibt die Leiste einzeilig.
   return `
     <footer class="bm-fuss">
       <span class="bm-fuss-l">${esc(datum)}</span>
-      <span class="bm-fuss-m">${esc(hinweis || '')}</span>
+      <span class="bm-fuss-m">${diffHtml || esc(hinweis || '')}</span>
       <span class="bm-fuss-r">${esc(ort)}</span>
     </footer>`;
 }
@@ -452,8 +483,14 @@ export function buildBeamerHtml(data) {
     liveDgs: new Set(statusList.filter((d) => d.status === 'laufend').map((d) => d.nr)),
   };
 
-  const leer = alle.every((p) => !hatGespielt(p))
-    ? 'Noch kein Ergebnis erfasst — die Tafel füllt sich mit dem ersten Wurf.'
+  const gespielt = alle.some((p) => hatGespielt(p));
+  const leer = gespielt
+    ? ''
+    : 'Noch kein Ergebnis erfasst — die Tafel füllt sich mit dem ersten Wurf.';
+  // Vor dem ersten Wurf keine Differenz: ein „0" vor dem Anspiel ist keine Auskunft, und
+  // die Tafel soll nicht mit Nullen anfangen (dieselbe Regel wie bei `num`).
+  const diffHtml = gespielt
+    ? holzDiffHtml(summe(pHome, (p) => p.gesamt) - summe(pAway, (p) => p.gesamt))
     : '';
 
   // Überschrift nur, wenn eine eingestellt ist. Kein Rückfall auf den Wettkampfnamen: wer das
@@ -470,6 +507,6 @@ export function buildBeamerHtml(data) {
           ${teamTabelle(pAway, 'r', tabOpts)}
         </section>
       </div>
-      ${fussLeiste(wettkampf, leer)}
+      ${fussLeiste(wettkampf, leer, diffHtml)}
     </div>`;
 }
