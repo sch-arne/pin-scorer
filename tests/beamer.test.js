@@ -8,7 +8,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildBeamerHtml, beamerUrl, beamerOptionen } from '../js/views/beamer.js';
+import { buildBeamerHtml, beamerUrl, beamerOptionen, holzDiffHtml } from '../js/views/beamer.js';
 import { buildWettkampf } from '../js/logic/wettkampf-build.js';
 
 // Satz-Holz eines Spielers im Fixture: beide Teilsätze als Summen-Override.
@@ -267,4 +267,64 @@ test('beamerUrl nutzt den read-only Zuschauer-Code und bleibt kurz', () => {
   // an der Bedienleiste der Tafel ein (und merkt sie sich).
   assert.ok(!url.includes('spalten') && !url.includes('thema'), 'Einstellungen hängen noch in der URL');
   delete globalThis.location;
+});
+
+
+// ── Holzdifferenz unter den Gesamtsummen ───────────────────────────────────
+// Sie steht mittig in der Fussleiste, also genau zwischen den beiden Gesamtsummen der
+// Tabellen. Die ZAHL einmal, die Vorzeichen links und rechts — jedes ueber der Tabelle
+// seiner Mannschaft.
+
+// { zahl, links, rechts } aus dem gerenderten Block.
+function diffBlock(html) {
+  if (!html.includes('class="bm-holzdiff"')) return null;
+  const vz = [...html.matchAll(/<b class="bm-hd-vz ?([^"]*)">([^<]+)<\/b>/g)];
+  const zahl = html.match(/<span class="bm-hd-n">(\d+)<\/span>/);
+  return {
+    zahl: zahl ? Number(zahl[1]) : null,
+    links: vz[0] && { klasse: vz[0][1], zeichen: vz[0][2] },
+    rechts: vz[1] && { klasse: vz[1][1], zeichen: vz[1][2] },
+  };
+}
+
+test('holzDiffHtml: Heim vorn = gruenes Plus links, rotes Minus rechts', () => {
+  const b = diffBlock(holzDiffHtml(37));
+  assert.equal(b.zahl, 37, 'die Zahl steht ohne Vorzeichen in der Mitte');
+  assert.deepEqual(b.links, { klasse: 'is-plus', zeichen: '+' });
+  assert.deepEqual(b.rechts, { klasse: 'is-minus', zeichen: '−' });
+});
+
+test('holzDiffHtml: Gast vorn dreht die Vorzeichen um', () => {
+  const b = diffBlock(holzDiffHtml(-37));
+  assert.equal(b.zahl, 37, 'die Zahl bleibt ohne Vorzeichen');
+  assert.deepEqual(b.links, { klasse: 'is-minus', zeichen: '−' });
+  assert.deepEqual(b.rechts, { klasse: 'is-plus', zeichen: '+' });
+});
+
+test('holzDiffHtml: Gleichstand = beidseitig graues ±, keine Farbe', () => {
+  const b = diffBlock(holzDiffHtml(0));
+  assert.equal(b.zahl, 0);
+  assert.deepEqual(b.links, { klasse: '', zeichen: '±' });
+  assert.deepEqual(b.rechts, { klasse: '', zeichen: '±' });
+});
+
+test('Die Differenz steht in der Fussleiste und stimmt mit den Mannschaftssummen', () => {
+  const html = buildBeamerHtml(mkWettkampf());
+  assert.ok(/<span class="bm-fuss-m">\s*<span class="bm-holzdiff">/.test(html),
+    'die Differenz sitzt in der Mitte der Fussleiste');
+  // Die beiden Gesamtsummen stehen in den Summenzeilen der Tabellen.
+  const summen = [...html.matchAll(/bm-wert bm-sum is-ges">(\d+)</g)].map((m) => Number(m[1]));
+  assert.equal(summen.length, 2, 'je Mannschaft eine Gesamtsumme');
+  assert.equal(diffBlock(html).zahl, Math.abs(summen[0] - summen[1]));
+});
+
+test('Vor dem ersten Wurf keine Differenz — da steht der Hinweis an ihrer Stelle', () => {
+  const html = buildBeamerHtml(mkWettkampf({ gespielt: 0 }));
+  assert.equal(diffBlock(html), null);
+  assert.ok(html.includes('Noch kein Ergebnis erfasst'), 'stattdessen der Hinweis');
+});
+
+test('Auch ohne Wertung (Classic) steht die Differenz unten', () => {
+  const html = buildBeamerHtml(mkWettkampf({ preset: 'classic', teilsaetze: ['volle', 'abraeumen'] }));
+  assert.ok(diffBlock(html), 'die Differenz haengt nicht an der Wertung');
 });
