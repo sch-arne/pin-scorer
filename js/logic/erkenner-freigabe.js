@@ -177,3 +177,35 @@ export function kegelText(liste) {
   const k = [...new Set((liste || []).map(Number))].filter(Number.isInteger).sort((a, b) => a - b);
   return k.length ? k.join(' · ') : '—';
 }
+
+// ── Weitergeben an den nächsten Durchgang ──────────────────────────────────────
+//
+// Ein Wettkampf besteht aus mehreren Durchgängen, und jeder ist ein eigenes Spiel mit
+// eigenem Zustand. Den Nachweis in jedem einzeln zu führen hieße bei vier Durchgängen und
+// vier Mitspielern sechzehnmal ein Kegelbild stellen — an der Bahn, wo die Zeit fehlt.
+//
+// WARUM DAS DEN NACHWEIS NICHT AUFWEICHT: Er sagt „dieses GERÄT war an dieser Anlage", und
+// das bleibt über den Nachmittag wahr. Er wird deshalb weitergereicht, aber nur unter drei
+// Bedingungen, und jede verhindert einen anderen Missbrauch:
+//
+//   1. NUR AUF DIESEM GERÄT. Die Verbindung liegt im lokalen Speicher, nicht im geteilten
+//      Wettkampf. Sonst erbte das Telefon eines Mitspielers einen Nachweis, den es nie
+//      geführt hat — das Gegenteil dessen, wofür er da ist.
+//   2. NUR INNERHALB DESSELBEN WETTKAMPFS. Ein Einzelspiel erbt nichts, und ein Wettkampf
+//      erbt nichts von einem anderen: Sonst gälte ein Nachweis aus Osnabrück in Greven
+//      weiter, wo dieselbe Kamera-id nie gehangen hat.
+//   3. NUR HEUTE. Ein Wettkampf, der nach zwei Wochen fortgesetzt wird, verlangt einen
+//      neuen Nachweis — in der Zwischenzeit kann die Kamera verstellt worden sein, und
+//      genau das ist der Fehler, den der Nachweis fangen soll (24.11.2026).
+//
+// Was NICHT mitgeerbt wird, ist das Scharfschalten: Ein Durchgang, der die Verbindung erbt,
+// startet auf AUS. Eingeschaltet wird beim Anspiel, und erst das setzt den Stichtag —
+// sonst nähme der neue Durchgang die Einspielwürfe mit (siehe `erkSetzeModus`).
+export const VERBINDUNG_GILT_MS = 14 * 60 * 60 * 1000; // ein Spieltag, nicht länger
+
+export function verbindungGilt(eintrag, { wettkampfId = null, jetzt = Date.now() } = {}) {
+  if (!eintrag || !eintrag.zeit) return false;
+  if (!wettkampfId || eintrag.wettkampfId !== wettkampfId) return false;
+  const alter = jetzt - Date.parse(eintrag.zeit);
+  return Number.isFinite(alter) && alter >= 0 && alter <= VERBINDUNG_GILT_MS;
+}

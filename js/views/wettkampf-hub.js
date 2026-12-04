@@ -6,6 +6,7 @@ import { navigate, UNMOUNT_EVENT } from '../router.js';
 import {
   getActiveWettkampf, getWettkampf, getWettkampfGames, saveWettkampf,
   getGame, saveGame, saveErfassung, setActiveGame, deleteGame, setActiveWettkampf, deleteWettkampf,
+  getErkVerbindungen,
 } from '../store.js';
 import { computeWettkampfStats, durchgangStatusList, wettkampfBaseStatus } from '../logic/wettkampf.js';
 import { computeWertung, assignEwp } from '../logic/wettkampf-wertung.js';
@@ -17,6 +18,9 @@ import {
   getBruecke, pushErgebnis, holeStatus, holeSportwinnerLive, brueckeStatusInfo, brueckePushText,
 } from '../backend/sw-bruecke.js';
 import { lanePlan } from '../logic/bahnwechsel.js';
+import { MODUS, modusFuerBahn } from '../logic/erkennung-strom.js';
+import { erkennerFuerBahn } from '../logic/erkennung-zuordnung.js';
+import { verbindungGilt } from '../logic/erkenner-freigabe.js';
 import { wettkampfLoeschen } from './loeschen.js';
 import { loeschart, VERBERGEN, NUR_HIER } from '../logic/loeschen.js';
 import { teamUebersichtSection } from './wettkampf-teams.js';
@@ -28,7 +32,7 @@ import {
 import { printProtokollHTML } from '../logic/wurfprotokoll.js';
 import { downloadCSV } from '../logic/wurf-csv.js';
 import { istLizenzWettkampf, mergeSpielerNamen } from '../logic/spieler-identitaet.js';
-import { esc, fehlerText } from '../util.js';
+import { esc, fehlerText, relZeit } from '../util.js';
 import { revealCodeHtml, wireRevealCodes } from '../reveal-code.js';
 
 const STATUS_LBL = { vorbereitung: 'Vorbereitung', laufend: 'Läuft', offen: 'Offen', fertig: 'Fertig' };
@@ -52,6 +56,16 @@ export function wettkampfHubView() {
   let zpollTimer = null;   // Zuschauer-Polling-Intervall (nur-lesen)
   let zpollSig = '';       // letzter Snapshot-Fingerabdruck (Flicker/Scroll-Reset vermeiden)
   let meKonto = null;      // eigener Account (auth.uid()) — fuer die "Das bin ich"-Markierung
+
+  // ── Erkennung: Kamera der Anlage, quer über alle Durchgänge ─────────────────
+  // Der Hub ist die einzige Stelle, die den Wettkampf als Ganzes sieht. Die Erfassung zeigt
+  // immer nur IHREN Durchgang — wer wissen will, ob die Kamera überhaupt lebt und ob gerade
+  // mitgeschrieben wird, müsste sonst jeden Durchgang einzeln öffnen.
+  let erkMod = null;       // lazy geladenes backend/erkennung.js
+  let erkListe = [];       // Erkenner dieser Anlage
+  let erkPuls = {};        // Lebenszeichen je Erkenner-id
+  let erkMsg = '';         // Statuszeile der Erkennungs-Sektion
+  let erkFuerAnlage = '';  // Anlage, für die zuletzt geladen wurde (einmal je Anlage)
 
   // ── Hauptbereich: Durchgänge ODER Mannschafts-Auswertung ────────────────────
   // Unter der Mannschafts-Übersicht schaltet eine Leiste zwischen den Durchgängen (Erfassen)
@@ -167,6 +181,162 @@ export function wettkampfHubView() {
     if (el) el.textContent = syncMsg;
   }
 
+  // ── Erkennung: laden, lesen, schalten ───────────────────────────────────────
+
+  // Einmal je Anlage nachsehen, welche Kameras es gibt und wann sie zuletzt etwas gemeldet
+  // haben. Scheitert es (offline, keine Rechte), bleibt die Sektion einfach leer — sie ist
+  // eine Auskunft, kein Arbeitsschritt, und darf den Hub nicht aufhalten.
+  async function ladeErkennung(anlageId) {
+    if (!anlageId || erkFuerAnlage === anlageId) return;
+    erkFuerAnlage = anlageId;
+    try {
+      if (!erkMod) erkMod = await import('../backend/erkennung.js');
+      erkListe = await erkMod.erkennerFuerAnlage(anlageId);
+      if (erkListe.length) {
+        erkPuls = (await erkMod.erkennerPuls(erkListe.map((e) => e.id))) || {};
+      }
+      render();
+    } catch (e) {
+      erkListe = [];
+    }
+  }
+
+  // Welche Durchgänge der Schalter im Hub anfasst: der aktuelle und alle laufenden.
+  //
+  // NICHT die späteren. Der Stichtag hängt am Einschalten („ab jetzt zählt, was
+  // aufgezeichnet wird"), und ein Durchgang, der erst in einer Stunde gespielt wird, bekäme
+  // hier einen Stichtag von jetzt — er liefe dann vom Anspiel an mit und nähme die
+  // Einspielwürfe mit. Eingeschaltet wird, was gespielt wird.
+  function erkDurchgaenge(wettkampf, games) {
+    const aktiv = new Set(['laufend', 'vorbereitung']);
+    const byId = {};
+    games.forEach((g) => { byId[g.id] = g; });
+    return durchgangStatusList(wettkampf, games)
+      .filter((d) => aktiv.has(d.status) && byId[d.gameId])
+      .map((d) => ({ nr: d.nr, game: byId[d.gameId] }));
+  }
+
+  // Uhrzeit eines Nachweises, kurz. Dieselbe Form wie in der Erfassung (`erkUhr`).
+  function erkZeit(iso) {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime())
+      ? '—' : d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+  }
+
+  // Die Bahnen eines Durchgangs, die dieser Erkenner liest.
+  function erkBahnenVon(game, erkenner) {
+    const bahnen = (game.config && game.config.bahnListe) || [];
+    return bahnen.filter((b) => {
+      const f = erkennerFuerBahn(erkListe, b);
+      return f && f.id === erkenner.id;
+    });
+  }
+
+  // Schreibt den Schalter in die Durchgänge. `saveErfassung` und nicht der Sync-Weg: Modus
+  // und Stichtag gehören dem GERÄT (siehe `persistLocalOnly` in der Erfassung) und haben in
+  // der geteilten Fassung nichts zu suchen.
+  function erkSchalte(wettkampf, games, erkennerId, modus) {
+    const e = erkListe.find((x) => x.id === erkennerId);
+    if (!e) return;
+    const jetzt = new Date().toISOString();
+    let betroffen = 0;
+    erkDurchgaenge(wettkampf, games).forEach(({ game: g }) => {
+      const erf = g.erfassung || {};
+      if (!erf.erkModus || typeof erf.erkModus !== 'object') erf.erkModus = {};
+      if (!erf.erkAb || typeof erf.erkAb !== 'object') erf.erkAb = {};
+      const bahnen = erkBahnenVon(g, e);
+      if (!bahnen.length) return;
+      bahnen.forEach((b) => {
+        erf.erkModus[String(b)] = modus;
+        // Einschalten setzt den Stichtag neu — genau wie an der Bahn. Ausschalten rührt ihn
+        // nicht an: Wer wieder einschaltet, soll einen frischen bekommen, keinen alten.
+        if (modus !== MODUS.AUS) erf.erkAb[String(b)] = jetzt;
+      });
+      saveErfassung(g.id, erf);
+      betroffen += 1;
+    });
+    erkMsg = betroffen
+      ? (modus === MODUS.AUS
+        ? `Erkennung aus (${betroffen} ${betroffen === 1 ? 'Durchgang' : 'Durchgänge'})`
+        : `Erkennung an — gezählt wird, was ab jetzt aufgezeichnet wird (${betroffen} ${betroffen === 1 ? 'Durchgang' : 'Durchgänge'})`)
+      : 'Kein Durchgang, auf den der Schalter wirkt';
+    render();
+  }
+
+  // Die Sektion im Hub: lebt die Kamera, steht der Nachweis, schreibt sie gerade mit?
+  function erkennungSection(wettkampf, games) {
+    if (!wettkampf.anlageId || !erkListe.length) return '';
+    const gespeicherte = getErkVerbindungen();
+    const dg = erkDurchgaenge(wettkampf, games);
+    const karten = erkListe.map((e) => {
+      const gesehen = e.gesehen_am || (erkPuls[e.id] || {}).gesehenAm || null;
+      const puls = gesehen
+        ? `<span class="erf-erk-puls is-on">🟢 zuletzt ${esc(relZeit(gesehen))}</span>`
+        : '<span class="erf-erk-puls">⚪ noch kein Wurf</span>';
+
+      // Verbunden gilt, wenn der geräteweite Nachweis trägt ODER ein Durchgang seinen
+      // eigenen hat (so fängt die Sektion auch Durchgänge von vor dieser Änderung ein).
+      const v = gespeicherte[e.id];
+      const weit = verbindungGilt(v, { wettkampfId: wettkampf.id });
+      let anBahnen = 0;
+      let gesamtBahnen = 0;
+      const laufen = [];
+      dg.forEach(({ nr, game: g }) => {
+        const erf = g.erfassung || {};
+        const eigen = !!((erf.erkVerbindung || {})[e.id]);
+        const bahnen = erkBahnenVon(g, e);
+        let anHier = 0;
+        bahnen.forEach((b) => {
+          gesamtBahnen += 1;
+          const abgelegt = (erf.erkModus || {})[String(b)];
+          const m = modusFuerBahn({
+            erkenner: e,
+            verbunden: weit || eigen,
+            // Dieselbe Vorgabe wie in der Erfassung (`erkVerbindungErben`): Ein GEERBTER
+            // Nachweis -- der Durchgang hat noch keinen eigenen -- faengt ausgeschaltet an.
+            // Ohne diese Zeile meldete der Hub am 04.12.2026 "schreibt mit" fuer einen
+            // Durchgang, der beim Oeffnen sofort auf Aus sprang.
+            gespeichert: abgelegt == null && !eigen ? MODUS.AUS : abgelegt,
+          });
+          if (m !== MODUS.AUS) { anBahnen += 1; anHier += 1; }
+        });
+        if (anHier) laufen.push(`Durchgang ${nr} (${anHier} ${anHier === 1 ? 'Bahn' : 'Bahnen'})`);
+      });
+      const verbunden = weit
+        || dg.some(({ game: g }) => ((g.erfassung || {}).erkVerbindung || {})[e.id]);
+
+      const stand = !verbunden
+        ? '<p class="field-hint">Nicht verbunden. Der Ortsnachweis wird einmal an der Bahn geführt — im Durchgang unter ⚙ an der Bahn. Danach gilt er hier für alle weiteren Durchgänge dieses Wettkampfs.</p>'
+        : (anBahnen
+          ? `<p class="field-hint">✍️ Schreibt gerade mit: ${esc(laufen.join(' · '))}.</p>`
+          : `<p class="field-hint">Verbunden${weit && v ? ` (nachgewiesen an Bahn ${esc(String(v.bahn))} um ${esc(erkZeit(v.zeit))})` : ''}, aber ausgeschaltet — es geht nichts in den Satz.</p>`);
+
+      const schalter = verbunden ? `
+        <div class="erf-erk-switch" role="group" aria-label="Erkennung ${esc(e.name || 'Kamera')}">
+          <button type="button" class="erf-btn${anBahnen ? '' : ' is-on'}"
+            data-erk-schalt="aus" data-erk-id="${esc(e.id)}">Aus</button>
+          <button type="button" class="erf-btn${anBahnen ? ' is-on' : ''}"
+            data-erk-schalt="automatik" data-erk-id="${esc(e.id)}">Automatik</button>
+        </div>
+        <p class="field-hint">Der Schalter gilt für den aktuellen und alle laufenden Durchgänge auf DIESEM Gerät${gesamtBahnen ? '' : ' — gerade ist keiner dabei'}. Einschalten setzt den Stichtag auf jetzt: Was vorher aufgezeichnet wurde (Einspielwürfe), bleibt draußen.</p>` : '';
+
+      return `
+        <div class="erf-erk-head">
+          <span class="erf-erk-title">👁 ${esc(e.name || 'Kamera')}</span>
+          ${puls}
+        </div>
+        ${stand}
+        ${schalter}`;
+    }).join('');
+
+    return `
+      <section class="field">
+        <label class="field-label">Erkennung</label>
+        ${karten}
+        <p class="join-msg" data-erk-msg role="status">${esc(erkMsg || '')}</p>
+      </section>`;
+  }
+
   function pushToBruecke(wettkampf, games) {
     if (!wettkampf || !wettkampf.sportwinner || !getBruecke()) return;
     // Offene Ergebnis-Konflikte einfrieren: diese Zellen NICHT nach Sportwinner schreiben,
@@ -238,10 +408,13 @@ export function wettkampfHubView() {
     root.classList.toggle('is-zuschauer', zuschauer);
     root.innerHTML = template(wettkampf, games, stats, wertung, syncMsg, kz, zuschauer,
       ichSlotOf(wettkampf, games), { ...auswertungFilter, tab: hubAnsicht },
-      { anlagen: anlagenListe, msg: anlageMsg }, meKonto);
+      { anlagen: anlagenListe, msg: anlageMsg }, meKonto,
+      zuschauer ? '' : erkennungSection(wettkampf, games));
     wire(wettkampf, games, zuschauer);
     // Fehlt die Anlage, brauchen wir die Auswahlliste — einmalig nachladen.
     if (!zuschauer && !wettkampf.anlageId) ladeAnlagen();
+    // Die Kameras der Anlage einmal nachsehen (Name, Lebenszeichen) — zeichnet neu, wenn da.
+    if (!zuschauer && wettkampf.anlageId) ladeErkennung(wettkampf.anlageId);
     paintSw(); // gehaltenen Brücken-Status ins frisch gerenderte DOM malen
     konfliktPanel.paint(); // offene Konflikte ins frisch gerenderte DOM malen
     if (!zuschauer) pushToBruecke(wettkampf, games);
@@ -768,6 +941,8 @@ export function wettkampfHubView() {
         render();
       }));
 
+    root.querySelectorAll('[data-erk-schalt]').forEach((b) => b.addEventListener('click',
+      () => erkSchalte(wettkampf, games, b.dataset.erkId, b.dataset.erkSchalt)));
     const share = root.querySelector('[data-action="share"]');
     if (share && !share.disabled) share.addEventListener('click', shareWettkampf);
 
@@ -999,7 +1174,7 @@ function exportSection(wettkampf, games) {
       </section>`;
 }
 
-function template(wettkampf, games, stats, wertung, syncMsg, kz, zuschauer, ichSlot, ansichtUi, anlageUi, konto) {
+function template(wettkampf, games, stats, wertung, syncMsg, kz, zuschauer, ichSlot, ansichtUi, anlageUi, konto, secErk) {
   const metaLine = [
     wettkampf.datum ? new Date(wettkampf.datum).toLocaleDateString('de-DE') : '',
     wettkampf.anlageName || '',
@@ -1085,8 +1260,8 @@ function template(wettkampf, games, stats, wertung, syncMsg, kz, zuschauer, ichS
   const inner = kz
     ? `${secTeam}${secSwitch}${secAuswertung}
        <div class="kz-main">${secDurchAktiv}</div>
-       <div class="kz-side">${secMehr}${secExport}</div>`
-    : `${secTeam}${secSwitch}${secAuswertung}${secDurchAktiv}${secMehr}${secExport}`;
+       <div class="kz-side">${secErk || ''}${secMehr}${secExport}</div>`
+    : `${secTeam}${secSwitch}${secAuswertung}${secDurchAktiv}${secErk || ''}${secMehr}${secExport}`;
 
   // Zurück dorthin, wo der Wettkampf gelistet ist: fertige stehen in der Historie
   // (Statistiken), noch laufende unter „Neues Spiel".

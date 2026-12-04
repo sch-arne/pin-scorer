@@ -52,6 +52,22 @@ export const MODUS = {
   AUTOMATIK: 'automatik',   // alles mit festem Platz wird eingetragen, mit Hinweis wo nötig
 };
 
+// Welche Stellung hat der Schalter einer Bahn WIRKLICH?
+//
+// EINE Wahrheit fuer zwei Ansichten: Die Erfassung (`erkModus` in views/spiel-laufend.js)
+// und der Wettkampf-Hub muessen dieselbe Antwort geben, sonst zeigt der Hub „laeuft",
+// waehrend die Erfassung schweigt — und niemand findet den Grund.
+//
+// Der gespeicherte Wert ist bewusst nur eine AUSNAHME: Steht nichts da, gilt Automatik.
+// Eine Bahn ohne Geraet oder ohne Ortsnachweis ist dagegen immer aus, und zwar hier an
+// einer Stelle, nicht in jeder Ansicht neu — eine Pruefung nur in der Oberflaeche waere
+// eine Zusage, die der Datenpfad nicht einhaelt.
+export function modusFuerBahn({ erkenner = null, verbunden = false, gespeichert = null } = {}) {
+  if (!erkenner) return MODUS.AUS;
+  if (!verbunden) return MODUS.AUS;
+  return gespeichert === MODUS.AUS ? MODUS.AUS : MODUS.AUTOMATIK;
+}
+
 // Wie lange ein gepufferter Wurf auf seinen Platz warten darf. Ein Satz dauert rund zehn
 // Minuten; wer dann noch keinen Platz gefunden hat, gehört zu einem Satz, der nie zustande
 // kommt (abgebrochen, von Hand erfasst, anderes Gerät). Er verfällt dann LOKAL — die Zeile
@@ -268,4 +284,21 @@ export function verarbeite(zeilen, ctx) {
 
   return { gesetzt, vorschlaege, vermerke, puffer: offen, verfallen, abgelehnt,
            gesehenBis: hoechste };
+}
+
+// Die Felder der Erfassung, die dem GERAET gehoeren und nicht der Datenbank: der
+// Ortsnachweis, der Schalter und der Stichtag. Sie stehen nirgends auf dem Server, und ein
+// Sync-Pull baut `erfassung` komplett neu -- ohne diese Liste waere der Ortsnachweis nach
+// jedem Pull weg (gefunden am 04.12.2026: ein Blick in den Wettkampf-Hub loeschte ihn).
+export const ERK_LOKALE_FELDER = ['erkVerbindung', 'erkModus', 'erkAb'];
+
+// Nur die vorhandenen davon, damit ein Spiel ganz ohne Erkennung keine leeren Objekte
+// bekommt und sein gespeicherter Stand unveraendert bleibt.
+export function erkennungLokal(erfassung) {
+  const erf = erfassung || {};
+  const raus = {};
+  ERK_LOKALE_FELDER.forEach((k) => {
+    if (erf[k] && typeof erf[k] === 'object') raus[k] = erf[k];
+  });
+  return raus;
 }

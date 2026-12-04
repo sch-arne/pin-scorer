@@ -28,6 +28,7 @@ export { istLizenzWettkampf };
 import { sportwinnerOhnePersonendaten } from '../logic/wettkampf-build.js';
 import { ohneVerborgene } from '../logic/loeschen.js';
 import { papierkorbEintraege, AUFBEWAHRUNG_TAGE } from '../logic/papierkorb.js';
+import { erkennungLokal } from '../logic/erkennung-strom.js';
 import { computeGameStats } from '../logic/statistik.js';
 import { teilsatzRanges } from '../logic/teilsaetze.js';
 import { ergebnisZeilen } from '../logic/ergebnis-snapshot.js';
@@ -105,7 +106,12 @@ function assembleLocalGame(sp, spieler, blocks) {
     // verloren gehen. Aus der vorhandenen lokalen Kopie uebernehmen.
     ichIndex: (getGame('r-' + sp.id) || {}).ichIndex ?? null,
     config,
-    erfassung: { aktiverSpieler: 0, aktiverSatz: 0, bloecke },
+    // Die Wuerfe kommen vom Server, der Erkennungs-Stand NICHT: Ortsnachweis, Schalter und
+    // Stichtag gehoeren dem GERAET (siehe `persistLocalOnly` in views/spiel-laufend.js) und
+    // stehen nirgends in der Datenbank. Ohne diese Uebernahme loescht sie jeder Pull --
+    // am 04.12.2026 war ein im Durchgang gefuehrter Ortsnachweis nach einem Blick in den
+    // Wettkampf-Hub wieder weg. Dieselbe Begruendung wie bei `ichIndex` zwei Zeilen hoeher.
+    erfassung: { aktiverSpieler: 0, aktiverSatz: 0, bloecke, ...erkennungLokal((getGame('r-' + sp.id) || {}).erfassung) },
     // Besitz-Landkarte fuer die UI-Sperren (position -> {id, besitzer, heartbeat}).
     spielerOwners: ownersMap(spieler),
     updatedAt: sp.aktualisiert_am,
