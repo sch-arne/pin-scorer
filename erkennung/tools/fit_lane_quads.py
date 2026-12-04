@@ -30,6 +30,22 @@ besten macht. Die Form des Vierecks bleibt dabei erhalten: Die perspektivische
 Verzerrung der Tafel aendert sich beim Zoomen kaum, und sie neu zu schaetzen
 haette weit mehr Freiheitsgrade als Messpunkte.
 
+AUS EINER DATEI ODER AUS DEM LIVESTREAM. Ein Stream laesst sich nicht
+durchblaettern -- `CAP_PROP_POS_FRAMES` setzt dort nichts. Deshalb sammelt
+`stichproben()` bei einer Stream-Quelle die Bilder im Vorbeilaufen: lesen,
+verwerfen, alle `--abstand` Sekunden eines behalten. Der ABSTAND ist nicht
+Bequemlichkeit, sondern Bedingung -- das Guetemass verlangt, dass die gruene
+Lampe ueber die Stichproben STREUT. Zwoelf Bilder im Abstand von sechs
+Sekunden decken mehrere Gruenzyklen ab; zwoelf aufeinanderfolgende Bilder
+decken denselben Moment zwoelfmal ab.
+
+GEMESSEN 2026-11-24 an der Hallenkamera: Die Kamera war seit dem 2026-09-08
+verstellt, `Training.json` sass daneben, und `run_analysis` lief 12 Minuten
+mit "0 Wuerfe | 0 Gruenzyklen", waehrend drei Leute spielten. Mit diesem
+Werkzeug auf dem Livestream: Note 0,25-0,96 -> 1,92-2,31, gruen 0,00 -> 0,42
+bis 1,00, Ziffern 0 % -> 100 %. Gefunden haette das `tools/vorab_check.py` --
+in einer Minute und ohne etwas zu aendern.
+
 Das Werkzeug schreibt immer eine NEUE Datei.
 """
 
@@ -52,6 +68,80 @@ from kegel_cv.detection.digit_reader import CalibratedDigitReader  # noqa: E402
 from kegel_cv.detection.lamp_detectors import HsvGreenDetector  # noqa: E402
 
 FELDER = ("throw_number", "total_b")
+
+
+def oeffne(quelle: str):
+    """Quelle oeffnen -- mit Fristen, damit ein stummer Stream nicht haengt."""
+    cap = cv2.VideoCapture()
+    cap.open(quelle, cv2.CAP_FFMPEG,
+             [int(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC), 20000,
+              int(cv2.CAP_PROP_READ_TIMEOUT_MSEC), 15000])
+    if not cap.isOpened():
+        raise SystemExit(f"Quelle nicht erreichbar: {quelle}")
+    return cap
+
+
+def stichproben(quelle: str, *, anzahl: int = 12, abstand: float = 6.0,
+                frames: str | None = None, laut: bool = True) -> list:
+    """Zeitlich verteilte Einzelbilder -- aus einer Datei ODER einem Stream.
+
+    Bei einer DATEI wird gesprungen (schnell). `frames` erzwingt bestimmte
+    Bildnummern; ohne das werden `anzahl` Stichproben ueber die ganze Datei
+    verteilt. Bei einem STREAM wird gelesen und verworfen, denn springen geht
+    dort nicht -- das kostet `anzahl * abstand` Sekunden echte Zeit.
+    """
+    datei = Path(quelle).exists()
+    cap = oeffne(quelle)
+    bilder = []
+    try:
+        if datei and frames:
+            for n in (int(x) for x in frames.split(",")):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(n))
+                ok, bild = cap.read()
+                if ok and bild is not None:
+                    bilder.append(bild)
+        elif datei:
+            gesamt = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            if gesamt <= 1:
+                raise SystemExit("Datei hat keine lesbare Laenge")
+            for i in range(anzahl):
+                cap.set(cv2.CAP_PROP_POS_FRAMES,
+                        float(int(gesamt * (i + 0.5) / anzahl)))
+                ok, bild = cap.read()
+                if ok and bild is not None:
+                    bilder.append(bild)
+        else:
+            # Stream: im Vorbeilaufen abtasten. `CAP_PROP_FPS` ist bei RTSP oft
+            # 0 oder gelogen -- daher die 15 als Rueckfall. Gezaehlt werden
+            # Bilder, nicht Sekunden: Eine Uhr haette die Wartezeit auf ein
+            # ruckelndes Netz mitgerechnet und zu frueh aufgehoert.
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            if not 1.0 < fps < 120.0:
+                fps = 15.0
+            ueberspringen = max(1, int(round(fps * abstand)))
+            if laut:
+                print(f"Stream: {anzahl} Stichproben im Abstand von "
+                      f"{abstand:.0f} s (dauert ~{anzahl * abstand:.0f} s) ...",
+                      flush=True)
+            fehl = 0
+            while len(bilder) < anzahl and fehl < 50:
+                ok, bild = cap.read()
+                if not ok or bild is None:
+                    fehl += 1
+                    continue
+                bilder.append(bild)
+                if laut:
+                    print(f"  {len(bilder)}/{anzahl}", flush=True)
+                if len(bilder) < anzahl:
+                    for _ in range(ueberspringen):
+                        if not cap.grab():
+                            fehl += 1
+                            break
+    finally:
+        cap.release()
+    if not bilder:
+        raise SystemExit("Keine Frames gelesen")
+    return bilder
 
 
 def verschoben(quad: list, dx: float, dy: float, sx: float, sy: float) -> list:
@@ -114,8 +204,14 @@ def main() -> int:
     p.add_argument("--calibration", required=True, type=Path,
                    help="Kalibrierung, deren ROI-Layout uebernommen wird")
     p.add_argument("--out", required=True, type=Path)
-    p.add_argument("--frames", default="50000,90000,130000,170000,210000,250000",
-                   help="Stichproben ueber die Aufnahme verteilt")
+    p.add_argument("--frames", default=None,
+                   help="feste Bildnummern, nur bei einer Datei; ohne das "
+                        "werden --anzahl Stichproben gleichmaessig verteilt")
+    p.add_argument("--anzahl", type=int, default=12,
+                   help="Zahl der Stichproben")
+    p.add_argument("--abstand", type=float, default=6.0,
+                   help="Sekunden zwischen den Stichproben, nur bei einem "
+                        "Stream; sie muessen mehrere Gruenzyklen abdecken")
     p.add_argument("--span", type=float, default=90.0,
                    help="wie weit die Suche in Pixeln geht")
     a = p.parse_args()
@@ -125,21 +221,8 @@ def main() -> int:
     leser = CalibratedDigitReader(cfg.detection.digits)
     gruen = HsvGreenDetector(cfg.detection.green)
 
-    cap = cv2.VideoCapture()
-    cap.open(a.source, cv2.CAP_FFMPEG,
-             [int(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC), 20000,
-              int(cv2.CAP_PROP_READ_TIMEOUT_MSEC), 15000])
-    if not cap.isOpened():
-        raise SystemExit("Quelle nicht erreichbar")
-    bilder = []
-    for n in (int(x) for x in a.frames.split(",")):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, float(n))
-        ok, bild = cap.read()
-        if ok and bild is not None:
-            bilder.append(bild)
-    cap.release()
-    if not bilder:
-        raise SystemExit("Keine Frames gelesen")
+    bilder = stichproben(a.source, anzahl=a.anzahl, abstand=a.abstand,
+                         frames=a.frames)
     print(f"{len(bilder)} Stichproben geladen\n")
 
     roh = json.loads(a.calibration.read_text(encoding="utf-8"))

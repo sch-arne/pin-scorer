@@ -10,12 +10,15 @@ from __future__ import annotations
 import json
 import time
 
+import pytest
+
 from kegel_cv.config.schema import AppConfig
 from kegel_cv.models.throw import ThrowResult, ThrowStatus
 from kegel_cv.sinks.base import NullSink, ResultSink
 from kegel_cv.sinks.factory import build_sink
 from kegel_cv.sinks.payload import throw_to_row
 from kegel_cv.sinks.queued import QueuedSink
+from kegel_cv.sinks.pins_scorer import ENV_EIN
 
 
 def wurf(nummer: int = 1, bahn: int = 2, kegel: int = 6) -> ThrowResult:
@@ -186,6 +189,23 @@ class TestQueuedSink:
         assert len(innen.zeilen) == 1, "nur der dritte Wurf kommt durch"
 
 
+@pytest.fixture(autouse=True)
+def ohne_pins_scorer(monkeypatch):
+    """Der Pin-Scorer-Schalter darf diese Tests nicht steuern.
+
+    HIER GESTOLPERT: `build_sink` prueft ZUERST `PINS_SCORER` und baut dann den
+    Pin-Scorer-Versand -- der allgemeine Supabase-Zweig, um den es in dieser
+    Datei geht, wird dann nie erreicht. Auf dem Entwicklungsrechner steht der
+    Schalter in `erkennung/.env`, und `load_config()` zieht die Datei in die
+    Umgebung. Vier Tests dieser Datei schlugen deshalb NUR DORT fehl, wo eine
+    eingerichtete `.env` liegt, und waren auf einem frischen Rechner gruen --
+    das Fehlerbild, das man am schwersten glaubt.
+
+    Den Pin-Scorer-Zweig pruefen die eigenen Dateien dazu; hier muss er weg.
+    """
+    monkeypatch.delenv(ENV_EIN, raising=False)
+
+
 class TestFactory:
     def test_ohne_einstellung_wird_nichts_versendet(self):
         assert isinstance(build_sink(AppConfig()), NullSink)
@@ -225,19 +245,27 @@ class TestAdresseAusDerUmgebung:
     Rueckfall -- sie benennt die Datenbank eines bestimmten Vereins und hat in
     einer geteilten Datei nichts verloren (2026-09-11)."""
 
-    def _cfg(self, url: str = ""):
+    def _cfg(self, monkeypatch, url: str = ""):
         # ZUERST laden: `load_config` liest die `.env` in die Umgebung. Wer
         # danach setzt oder loescht, gewinnt -- andersherum holt die Datei den
         # geloeschten Wert still zurueck.
+        #
+        # UND DESHALB STEHT DAS `delenv` HIER und nicht nur in der Fixture:
+        # `load_config` holt den Pin-Scorer-Schalter aus der `.env` zurueck,
+        # nachdem die Fixture ihn entfernt hat. `build_sink` prueft ihn zuerst
+        # und baut dann den Pin-Scorer-Versand -- der Zweig, um den es hier
+        # geht, wird nie erreicht, und die Zusicherung vergleicht gegen die
+        # echte Vereinsdatenbank aus der Datei.
         from kegel_cv.config import load_config
         cfg = load_config()
+        monkeypatch.delenv(ENV_EIN, raising=False)
         cfg.output.supabase.enabled = True
         cfg.output.supabase.url = url
         return cfg
 
     def test_die_umgebung_gewinnt(self, monkeypatch):
         from kegel_cv.sinks.factory import build_sink
-        cfg = self._cfg("https://ausderdatei.supabase.co")
+        cfg = self._cfg(monkeypatch, "https://ausderdatei.supabase.co")
         monkeypatch.setenv("SUPABASE_KEY", "sb_secret_test")
         monkeypatch.setenv("SUPABASE_URL", "https://ausderumgebung.supabase.co")
         sink = build_sink(cfg)
@@ -245,7 +273,7 @@ class TestAdresseAusDerUmgebung:
 
     def test_ohne_umgebung_zaehlt_die_datei(self, monkeypatch):
         from kegel_cv.sinks.factory import build_sink
-        cfg = self._cfg("https://ausderdatei.supabase.co")
+        cfg = self._cfg(monkeypatch, "https://ausderdatei.supabase.co")
         monkeypatch.setenv("SUPABASE_KEY", "sb_secret_test")
         monkeypatch.delenv("SUPABASE_URL", raising=False)
         sink = build_sink(cfg)
@@ -257,7 +285,7 @@ class TestAdresseAusDerUmgebung:
         import logging
         from kegel_cv.sinks.base import NullSink
         from kegel_cv.sinks.factory import build_sink
-        cfg = self._cfg("")
+        cfg = self._cfg(monkeypatch, "")
         monkeypatch.setenv("SUPABASE_KEY", "sb_secret_test")
         monkeypatch.delenv("SUPABASE_URL", raising=False)
         with caplog.at_level(logging.WARNING):
