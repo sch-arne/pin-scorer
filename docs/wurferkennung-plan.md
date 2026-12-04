@@ -443,3 +443,107 @@ werden wie immer komplett eingespielt — **erst Test-DB, dann Prod.**
 | Aufkleber-Route | `js/views/erkenner-tag.js` | Route und View geprüft, RPC offen |
 | Kopplung am Bahnrechner | `erkennung/src/kegel_cv/sinks/kopplung.py` | 22 Unit-Tests |
 | Lebenszeichen | Trigger + `erkenner_puls` | offen: gegen die Test-DB |
+
+---
+
+## 10. Auf Prod — der Übergang (04.12.2026)
+
+Gemessener Stand, nicht erinnerter: Die **Test-DB ist vollständig**
+(`supabase/pruefe_wurferkennung.sql` sagt 25 von 25), die Erkennung schreibt
+dort echte Würfe, und am 24.11. stimmten nach dem Nachführen der Kalibrierung
+**alle drei Bahnen des letzten Satzes aufs Holz** mit den Tafeln überein
+(210/191/202). Auf Prod steht von der Erkennung dagegen **noch nichts**.
+
+### Was NICHT dazugehört — zwei vermeintliche Blocker
+
+* **Keine Migration.** Siehe oben („Keine Migration"): Die Erkennung bringt
+  keine Datenänderung mit, nur Tabellen, Spalten und Policies. Die stehen in
+  `schema.sql`/`policies.sql`, beide sind idempotent und werden komplett
+  eingespielt. Eine nummerierte Datei unter `supabase/migrations/` wäre hier
+  falsch — dort gehören **einmalige Datenänderungen** hin.
+* **Die Edge Functions sind kein Blocker.** `erkenner-anlegen` und
+  `erkenner-koppeln` sind nirgends deployt (404), und ohne eine Supabase-CLI
+  auf dem Rechner geht das nur über das Dashboard. Gebraucht werden sie für
+  den *bequemen* Weg (Erkenner in der App anlegen, Kopplungscode). Der
+  **Notweg steht daneben und ist dokumentiert**: Login im Dashboard,
+  `erkenner`-Zeile per SQL, fünf Werte in die `.env`. Für den ersten Spieltag
+  reicht das.
+
+### Zu Hause, ohne Kamera
+
+1. **Prod-DB füllen.** Im SQL-Editor des Prod-Projekts (`bajiihfyvupvsdsxwdkj`)
+   erst `supabase/schema.sql`, dann `supabase/policies.sql` — komplett.
+   Danach die Gegenprobe `supabase/pruefe_wurferkennung.sql`: **jede der 25
+   Zeilen muss „ja" sagen.** Die Abfrage ändert nichts und ist in beide
+   Richtungen geprüft (sie meldet auch, wenn etwas fehlt).
+2. **Login für den Erkenner** anlegen: Dashboard → Authentication → Add user,
+   *Auto Confirm* an. **Nicht per SQL** — die GoTrue-Fallen
+   (`auth.identities`, leere Zeichenketten statt `NULL`) stehen in
+   `erkennung/docs/PINS_SCORER.md` und haben schon einmal einen Anlauf
+   gekostet.
+3. **Anlage auf Prod prüfen.** Ohne Anlage gibt es keinen Erkenner, und ohne
+   Anlage bleibt ein Spiel rein lokal.
+4. **`erkenner`-Zeile anlegen** — das SQL steht in `PINS_SCORER.md` unter
+   „Erkenner eintragen". Der `returning id` ist die `PINS_SCORER_ERKENNER`.
+   `bahn_id` bleibt **leer** (eine Kamera liest alle vier Tafeln), und
+   `bahn_zuordnung` bleibt **leer**: Die Kalibrierung trägt
+   `real_lane_number` 2–5, `throw_analyzer` schickt `display_number`, also
+   steht die echte Bahnnummer schon in der Zeile. Das ist im Code
+   nachgesehen, nicht geraten.
+5. **App deployen:** PR #33 nach `main`.
+6. **`erkennung/.env` auf Prod umstellen** — siehe die Falle darunter.
+7. **Anbindung prüfen, ohne auf ein Spiel zu warten:**
+   `.venv/Scripts/python.exe tools/pins_scorer_pruefen.py --wurf`. Die
+   Probezeile steht auf Bahn 0 und geht wieder weg mit
+   `delete from erkannter_wurf where video_id = 'pruefung';`
+
+### An der Bahn, vor dem Anspiel
+
+8. **Kamera finden.** Die IP wandert (dokumentiert war `10.0.0.8`, am 24.11.
+   lag sie auf `172.17.0.108`). Finden statt raten: Ping-Sweep über das
+   Subnetz, dann auf **Port 554 UND 9000** prüfen. Kanal **02** ist die
+   Bahnansicht; **Kanal 01 ist eine andere Perspektive** und zeigt die Decke.
+9. **`tools/vorab_check.py`** gegen den Livestream. Endet es mit „SO NICHT
+   STARTEN", nennt es den Befehl zum Nachführen. Das ist der Schritt, der am
+   24.11. gefehlt hat.
+10. **Rohmitschnitt starten** (`tools/schneide_stream_mit.py`, ~49 MB/min).
+    Solange die Erkennung nicht lange trägt, ist er das Wichtigste am Tag: Er
+    lässt sich hinterher vollständig neu auswerten.
+11. **`tools/run_analysis.py --send`** starten.
+12. **In der App:** Spiel anlegen (Anlage wählen!), teilen, Erfassung öffnen,
+    Erkennung je Bahn einschalten → **Ortsnachweis**.
+13. **Einen Wurf gegen die Tafel prüfen**, bevor es ernst wird.
+
+### Die Falle beim Umstellen der `.env`
+
+`load_env_file` **überschreibt keine bereits gesetzte Umgebungsvariable** — mit
+Absicht, und der Docstring warnt davor. Steht `PINS_SCORER_URL` also aus einem
+früheren `setx` in der Benutzerumgebung, bleibt jede Änderung an der Datei
+**wirkungslos**, und die Erkennung schreibt den ganzen Spieltag in die
+Test-Datenbank, ohne dass etwas auffällt. Nachgesehen am 04.12.2026: In der
+Benutzer- und Maschinenumgebung dieses Rechners steht **keine** der sechs
+`PINS_SCORER_*`-Variablen, die Falle ist also nicht scharf. Trotzdem gilt: Die
+erste Zeile des Protokolls nennt die Zieladresse, und **die ist zu lesen**:
+
+```
+Erkannte Wuerfe gehen an https://<projekt>.supabase.co/rest/v1/erkannter_wurf als Erkenner ...
+```
+
+### Was weiterhin ungeprüft ist, und das ehrlich
+
+**Der Live-Weg in die App ist nie gelaufen.** Am 24.11. lief nur
+Kamera → Erkennung → `erkannter_wurf`. Die App-Seite —
+`backend/erkennung.js` holt und abonniert, `erkVerarbeite` ordnet zu,
+`addWurfAn` schreibt in den Satz — hat **kein einziges Mal echte Kamerazeilen
+verarbeitet**: Der Ortsnachweis fehlte, und ohne ihn liefert `erkModus()`
+immer AUS. Die 180 Würfe am Ende wurden per SQL eingetragen und haben genau
+diesen Code umgangen. Bewiesen ist das Datenformat, nicht der Code, der es im
+Betrieb füllt. **Schritt 12 und 13 sind deshalb der eigentliche Test des
+Tages**, nicht die Erkennung.
+
+Und die Messung, die oben unter „Was offen blieb" steht, ist weiter offen:
+**ob ein am Bedienpult gestelltes Kegelbild überhaupt eine Zeile erzeugt.**
+Der Nachweis trägt in beiden Fällen — ein geworfener Ball meldet sich sicher,
+und bei einem Lebenszeichen ohne passendes Bild bietet die Oberfläche
+„Trotzdem verbinden" an. Das Ergebnis der ersten echten Messung gehört
+hierher.

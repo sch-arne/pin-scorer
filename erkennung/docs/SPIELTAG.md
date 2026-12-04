@@ -4,6 +4,43 @@ Für den Einsatz vor Ort. Alles Weitere steht in `.claude/skills/ORCHESTRATION.m
 
 ---
 
+## Zuerst: sitzt die Kalibrierung noch?
+
+**Das ist der erste Handgriff des Tages, vor allem anderen.** Eine Minute, und
+es wird nichts verändert:
+
+```bash
+python tools/vorab_check.py --calibration data/calibrations/Halle_2026-11-24_auto.json --source "rtsp://<kamera>/h265Preview_02_main"
+```
+
+Es sagt je Bahn ein Urteil und endet mit Rückgabewert 1, wenn eine Tafel nicht
+sitzt. Steht dort **„SO NICHT STARTEN"**, nennt es den Befehl zum Nachführen.
+
+**Warum das ganz oben steht — der 24.11.2026.** Die Kamera war seit dem
+08.09. verstellt worden. Die Analyse lief **zwölf Minuten mit
+„0 Würfe | 0 Grünzyklen", während drei Leute spielten**, und der erste Satz war
+danach nicht mehr aufzuzeichnen. Im Protokoll sah das harmlos aus; der einzige
+Hinweis war eine Zeile über eine „verdeckte" Tafel. Der Fehler war nicht, dass
+die Erkennung schlecht war — sie war **stumm, und Stummheit sieht aus wie
+Ruhe**. Eine Kalibrierung ist kein Besitz: Sie wandert mit der Kamera.
+
+Danach die Anbindung, ebenfalls ohne auf ein Spiel zu warten:
+
+```bash
+python tools/pins_scorer_pruefen.py --wurf   # schreibt auf Bahn 0, siehe Datei
+```
+
+Und als Netz darunter, wenn die Erkennung noch nicht lange trägt: einen
+**Rohmitschnitt** mitlaufen lassen. Er lässt sich hinterher mit einer guten
+Kalibrierung vollständig neu auswerten, und die Erkennung nebenher kostet
+nichts (beide liefen am 24.11. gleichzeitig mit Tempo 1,00x).
+
+```bash
+python tools/schneide_stream_mit.py --minuten 90 --out C:/Kegel_Mitschnitt/<datum>.mp4   # ~49 MB/min
+```
+
+---
+
 ## Ablauf
 
 ```bash
@@ -64,6 +101,7 @@ verfehlt.
 
 ## Was zu prüfen ist, bevor es losgeht
 
+- [ ] `tools/vorab_check.py` endet mit „ALLES GUT" (siehe oben)
 - [ ] Vorschaubild zeigt das Overlay mit allen vier Tafeln
 - [ ] Nach den ersten Würfen: Kegelzahl in der Tabelle stimmt mit der Tafel
 - [ ] `wuerfe.csv` wächst mit
@@ -86,6 +124,17 @@ womoeglich die Kalibrierung nicht zur Tafel
 „keine Lampe im Bild" — die unbeleuchtete Lampe sitzt auf beigem Gehäuse mit
 Grünanteil und liegt bei 17–24. Fällt der Score unter 2, friert die Bahn ein,
 damit kein Wurf erfunden wird, wenn jemand davorsteht.
+
+> **Die 17–24 gelten nicht überall, und darauf darf sich keine Prüfung
+> stützen.** Gemessen am 24.11.2026 mit einer nachweislich richtig sitzenden
+> Kalibrierung derselben Halle: Die Stichproben mit dunkler Lampe lagen
+> **unter 5** — also genau dort, wo auch eine Tafel liegt, die gar nicht im
+> Bild ist. Die 17–24 stammen aus einer größeren Lampen-ROI (vor
+> `shrink_lamps`). Wer „grün = 0" als „Tafel sitzt falsch" liest, meldet
+> deshalb jede ruhende Bahn als Fehler. `tools/vorab_check.py` urteilt
+> darum nach den **Ziffern** und benutzt die Lampe nur als Auskunft: Die
+> führende Stelle von Wurfnummer und Summe ist auf dieser Tafel immer null,
+> und die Tafel zeigt sie auch im Ruhezustand („000", „0000").
 
 Diese Schwelle ist **an einer einzigen Halle gemessen**. Passt sie zum neuen
 Ort nicht, meldet die Bahn nie wieder etwas. Abhilfe:
