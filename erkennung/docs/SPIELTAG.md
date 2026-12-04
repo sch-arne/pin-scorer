@@ -101,6 +101,12 @@ verfehlt.
 
 ## Was zu prüfen ist, bevor es losgeht
 
+- [ ] **Uhr des Rechners stellen** -- als Administrator `w32tm /resync /force`.
+      Am 04.12.2026 ging diese Uhr **5,9 s nach** (Quelle "Local CMOS Clock",
+      nie synchronisiert). Der Stichtag der App vergleicht die Uhr des Geraets
+      mit der Uhr der Datenbank: Geht die eigene Uhr VOR, verschluckt die App
+      die ersten Wuerfe nach dem Einschalten, und an der Bahn sieht es aus,
+      als laege es an der Kamera.
 - [ ] `tools/vorab_check.py` endet mit „ALLES GUT" (siehe oben)
 - [ ] Vorschaubild zeigt das Overlay mit allen vier Tafeln
 - [ ] Nach den ersten Würfen: Kegelzahl in der Tabelle stimmt mit der Tafel

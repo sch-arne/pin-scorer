@@ -571,16 +571,72 @@ erste Zeile des Protokolls nennt die Zieladresse, und **die ist zu lesen**:
 Erkannte Wuerfe gehen an https://<projekt>.supabase.co/rest/v1/erkannter_wurf als Erkenner ...
 ```
 
+### Was Schritt 0 gefunden hat (04.12.2026) — zwei Uhren
+
+Der Probelauf am Küchentisch lief durch: Erkennerliste sichtbar, Puls gelesen,
+Ortsnachweis gestellt (3 stehende Kegel), per gesendeter Zeile erfüllt,
+Verbindung automatisch („Bahnzuordnung bestätigt"), vier gesendete Würfe
+standen von allein im Satz, mit Rückverweis in der Datenbank. Der Weg, der
+nie gelaufen war, läuft.
+
+**Und dann das Neuladen.** Vorher standen vier Würfe im Satz, nachher fünf —
+der fünfte war der Nachweis-Wurf. Der Riegel, der ihn vorher draußen hielt,
+war nicht der Stichtag, sondern `erkGesehenBis`, und das lebt nur im
+Speicher. Nach dem Neuladen fängt es wieder bei 0 an.
+
+Warum der Stichtag nicht hielt, ist der eigentliche Fund:
+
+**Der Stichtag vergleicht zwei verschiedene Uhren.** `state.erkAb` ist eine
+Zeit DIESES Geräts, `recorded_at` eine Zeit der DATENBANK. Gemessen am
+04.12.2026 gegen die Test-Datenbank, dreimal: der Postgres-Server läuft
+**5,9 Sekunden vor** diesem Rechner (5,863 / 5,863 / 5,883 s). `w32tm /query
+/status` sagt auch, warum: Quelle „Local CMOS Clock", „nicht synchronisiert",
+nie eine erfolgreiche Synchronisierung. Die Uhr des Bahnrechners läuft frei.
+
+Die harmlose Richtung hat es gezeigt (ein Nachweis-Wurf zu viel). Die
+gefährliche ist die andere: Geht die eigene Uhr VOR, liegen die ersten echten
+Würfe nach dem Einschalten rechnerisch vor dem Stichtag und werden **still
+verschluckt**. An der Bahn sieht das aus wie „die Erkennung kommt nicht", und
+man sucht bei der Kamera.
+
+Drei Dinge daraus, alle am 04.12. umgesetzt und zweimal über ein Neuladen
+nachgemessen:
+
+1. **Der Nachweis-Wurf wird in der Datenbank vermerkt**, nicht per Stichtag
+   ausgesiebt: `erkVerbinde` setzt `verworfen_grund = 'Ortsnachweis, kein Wurf
+   des Spiels'`. Eine id vergleicht keine Uhren, und der Vermerk gilt für
+   jedes Gerät — genau richtig, denn dieser Ball ist für niemanden ein Wurf
+   des Spiels. Nur die EINE passende Zeile, nicht das ganze Zeitfenster: Auf
+   derselben Anlage kann parallel ein anderes Spiel laufen, dessen Würfe
+   derselbe Erkenner meldet.
+2. **Der Stichtag bekommt Kulanz** (`ERK_UHR_KULANZ_MS`, 15 s). Das deckt
+   üblichen Uhrendrift in der gefährlichen Richtung ab und kostet nur, was in
+   den letzten Sekunden vor dem Verbinden geworfen wurde.
+3. **`erkVerbinde` setzt den Stichtag neu**, für alle Bahnen dieses
+   Erkenners. Der Kommentar im Code behauptete, das erledige das Einschalten
+   des Schalters — das stimmte nicht: `erkModus()` liefert Automatik schon,
+   wenn die Verbindung steht und nichts anderes gespeichert ist, also kommt
+   `erkSetzeModus` auf dem normalen Weg nie vorbei.
+
+**Vor dem Spieltag: die Uhr des Bahnrechners stellen.** Als Administrator
+
+    w32tm /resync /force
+
+Das ist keine Kosmetik — es ist die Voraussetzung dafür, dass der Stichtag
+überhaupt etwas bedeutet.
+
 ### Was weiterhin ungeprüft ist, und das ehrlich
 
-**Der Live-Weg in die App ist nie gelaufen.** Am 24.11. lief nur
+**Mit der KAMERA ist der Weg in die App nie gelaufen.** Am 24.11. lief nur
 Kamera → Erkennung → `erkannter_wurf`. Die App-Seite —
 `backend/erkennung.js` holt und abonniert, `erkVerarbeite` ordnet zu,
 `addWurfAn` schreibt in den Satz — hat **kein einziges Mal echte Kamerazeilen
 verarbeitet**: Der Ortsnachweis fehlte, und ohne ihn liefert `erkModus()`
 immer AUS. Die 180 Würfe am Ende wurden per SQL eingetragen und haben genau
-diesen Code umgangen. Bewiesen ist das Datenformat, nicht der Code, der es im
-Betrieb füllt.
+diesen Code umgangen. Seit dem 04.12. ist dieser Code geprüft — aber mit
+gesendeten Zeilen, nicht mit Kamerazeilen. Was weiter offen ist: ob die
+Erkennung an der Bahn Zeilen liefert, die gut genug sind, und ob der
+Ortsnachweis mit einem echten Ball durchgeht.
 
 **Und genau deshalb steht Schritt 0 oben.** Dieser Weg braucht keine Kamera:
 `tools/erkennung-wuerfe-senden.py` meldet sich als der echte Erkenner an und

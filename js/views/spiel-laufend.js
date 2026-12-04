@@ -667,6 +667,17 @@ export function spielLaufendView() {
   const ERK_UNGEBUNDEN_MAX = 50;
   const ERK_FREI_TAKT_MS = 3000;     // wie oft nach der Nachweis-Zeile gesehen wird
 
+  // UHRENVERSATZ. Der Stichtag ist eine Zeit DIESES Geräts, `recorded_at` eine Zeit der
+  // DATENBANK -- zwei Uhren, und sie gehen nicht gleich. Am 04.12.2026 gemessen: der
+  // Postgres-Server lief 5,9 s VOR diesem Rechner (dreimal gemessen, 5,863-5,883 s).
+  // Geht die eigene Uhr VOR, fällt die gefährliche Richtung an: Die ersten echten
+  // Würfe nach dem Einschalten liegen dann rechnerisch vor dem Stichtag und werden
+  // STILL verschluckt -- es sieht aus wie "die Erkennung kommt nicht". Dagegen diese
+  // Kulanz. Sie kostet nur, was in den letzten Sekunden VOR dem Verbinden geworfen wurde,
+  // und der Nachweis-Wurf selbst ist davon unabhaengig (er wird in der Datenbank
+  // vermerkt, siehe `erkVerbinde`).
+  const ERK_UHR_KULANZ_MS = 15000;
+
   // Diese vier leben im gespeicherten Zustand, damit sie ein Neuladen überstehen: der
   // Stichtag wäre sonst nach jedem Reload „jetzt" (und die Erkennung stumm), ein Hinweis
   // auf einen verlorenen Wurf wäre genau dann weg, wenn man ihn braucht, und ein neuer
@@ -804,7 +815,7 @@ export function spielLaufendView() {
       const bahn = bahnFuerLane(erk, z.lane);
       if (!aktiv.has(bahn)) return;
       const ab = state.erkAb[String(bahn)];
-      if (ab && Date.parse(z.recorded_at) < Date.parse(ab)) return;
+      if (ab && Date.parse(z.recorded_at) < Date.parse(ab) - ERK_UHR_KULANZ_MS) return;
       zeilen.push({ ...z, bahn });
     });
     if (!zeilen.length && !erkPuffer.length) return;
@@ -965,10 +976,17 @@ export function spielLaufendView() {
   // Zeilen gilt als abgearbeitet, sie sollen später (nach dem Stichtag) ganz normal
   // liegenbleiben.
   //
-  // WARUM DIE NACHWEIS-ZEILEN NICHT IM SATZ LANDEN: Der Schalter steht noch auf Aus, und
-  // beim Einschalten setzt `erkSetzeModus` den Stichtag auf JETZT — alles, was während des
-  // Nachweises aufgezeichnet wurde, liegt davor. Das ist kein Zufall, sondern der Grund,
-  // warum der Stichtag am Einschalten hängt und nicht am Öffnen des Spiels.
+  // WARUM DIE NACHWEIS-ZEILEN NICHT IM SATZ LANDEN: weil `erkVerbinde` den Stichtag der
+  // betroffenen Bahnen auf JETZT setzt — alles, was während des Nachweises aufgezeichnet
+  // wurde, liegt davor. Das ist kein Zufall, sondern der Grund, warum der Stichtag am
+  // Verbinden hängt und nicht am Öffnen des Spiels.
+  //
+  // Und es hing vorher am SCHALTER, was nicht trug: `erkModus` liefert Automatik schon,
+  // wenn die Verbindung steht und nichts anderes gespeichert ist — eingeschaltet wird also
+  // durch das Verbinden selbst, `erkSetzeModus` kommt nie vorbei. Am 04.12.2026 beim
+  // Probelauf gemessen: Vor dem Neuladen stand die Nachweis-Zeile nicht im Satz (nur weil
+  // `erkGesehenBis` nach dem ersten echten Wurf über ihr lag), nach dem Neuladen war sie
+  // der fünfte Wurf — mit dem Holz des Nachweis-Wurfs.
   function erkVerbindeStart(bahn) {
     const e = erkFuer(bahn);
     if (!e || !erkMod) return;
@@ -1025,7 +1043,8 @@ export function spielLaufendView() {
     if (!b) return;
     erkFrei.befund = b;
     if (b.ergebnis === 'treffer' || b.ergebnis === 'anzahl') {
-      erkVerbinde(erkFrei.erkennerId, erkFrei.bahn, b.ergebnis === 'treffer' ? 'bild' : 'anzahl');
+      erkVerbinde(erkFrei.erkennerId, erkFrei.bahn,
+        b.ergebnis === 'treffer' ? 'bild' : 'anzahl', b.zeile);
     }
     render();
   }
@@ -1036,9 +1055,26 @@ export function spielLaufendView() {
   //   'anzahl' — nur die Holzzahl passte (der Erkenner meldete keine Kegelnummern).
   //   'egal'   — jemand hat „trotzdem verbinden" gewählt: Lebenszeichen, kein Bildbeweis.
   //   'tag'    — über den Aufkleber an der Bahn.
-  function erkVerbinde(erkennerId, bahn, weg) {
+  function erkVerbinde(erkennerId, bahn, weg, nachweisZeile) {
     if (erkFreiTimer) { clearInterval(erkFreiTimer); erkFreiTimer = null; }
-    state.erkVerbindung[erkennerId] = { zeit: new Date().toISOString(), weg, bahn };
+    // Der Nachweis-Wurf ist kein Wurf dieses Spiels -- und er gilt für JEDES Gerät
+    // nicht, also gehört der Vermerk in die Datenbank und nicht in den Stichtag. Genau
+    // das ist der Riegel, der hält: Am 04.12.2026 stand die Nachweis-Zeile nach einem
+    // Neuladen als fünfter Wurf im Satz, weil der Stichtag zwei verschiedene Uhren
+    // verglich (siehe ERK_UHR_KULANZ_MS) -- eine id vergleicht keine Uhren.
+    if (erkMod && nachweisZeile && nachweisZeile.id != null) {
+      erkMod.verwerfen(nachweisZeile.id, 'Ortsnachweis, kein Wurf des Spiels')
+        .catch(() => {});
+    }
+    const jetzt = new Date().toISOString();
+    state.erkVerbindung[erkennerId] = { zeit: jetzt, weg, bahn };
+    // Stichtag NEU setzen, für jede Bahn dieses Erkenners: Was vor dem Verbinden
+    // aufgezeichnet wurde, gehört nicht ins Spiel — die Nachweis-Würfe zuerst, und
+    // dasselbe gilt für Einspielwürfe. Je Erkenner und nicht nur für die geprüfte Bahn,
+    // weil die Verbindung je Erkenner gilt (siehe `erkVerbindung`).
+    gameLanes().forEach((b) => {
+      if (erkFuer(b) && erkFuer(b).id === erkennerId) state.erkAb[String(b)] = jetzt;
+    });
     erkFrei = null;
     persistLocalOnly();
     const wie = weg === 'bild' ? ' — Bahnzuordnung bestätigt'
@@ -3641,7 +3677,10 @@ export function spielLaufendView() {
     mitBahn('erk-trennen', erkTrennen);
     mitBahn('erk-trotzdem', (bahn) => {
       const e = erkFuer(bahn);
-      if (e) erkVerbinde(e.id, bahn, 'egal');
+      // Auch hier die Zeile mitgeben: „Trotzdem verbinden" heißt, dass das Gerät sich
+      // gemeldet hat, nur nicht mit dem vorgegebenen Bild -- geworfen wurde trotzdem.
+      const z = erkFrei && erkFrei.befund ? erkFrei.befund.zeile : null;
+      if (e) erkVerbinde(e.id, bahn, 'egal', z);
     });
     act('erk-frei-ab', erkFreiAbbruch);
     const erkBildBtn = root.querySelector('[data-act="erk-bild"]');
