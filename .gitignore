@@ -7,7 +7,11 @@ js/backend/config.local.js
 
 # Zugang zur TEST-Datenbank, um schema.sql/policies.sql einzuspielen (PGURL=postgresql://...).
 # Niemals ins Repo: ein einmal gepushtes Passwort steht auch nach dem Loeschen in der Historie.
-supabase/.db-test.env
+# Datenbank-Zugaenge. ALLE, nicht nur die Test-Datei: Ein PGURL traegt das
+# Passwort des Datenbankbesitzers und umgeht damit jede Zeilen-Sicherheit.
+# Gemerkt am 2026-12-04, als nur `.db-test.env` dastand -- eine `.db-prod.env`
+# waere mitgelaufen.
+supabase/.db-*.env
 
 # Lokaler Sportwinner-Test-Roster (nicht deployen)
 roster.json
