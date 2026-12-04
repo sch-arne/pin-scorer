@@ -25,3 +25,6 @@ Wurfdaten_*.csv
 
 # Scratch der Supabase-CLI (Versionscache) - gehoert nicht ins Repo
 supabase/.temp/
+
+# Python-Zwischenstand der Werkzeuge in tools/ (erkennung/ hat seine eigene Regel)
+__pycache__/
