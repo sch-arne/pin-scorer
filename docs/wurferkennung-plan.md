@@ -571,6 +571,19 @@ erste Zeile des Protokolls nennt die Zieladresse, und **die ist zu lesen**:
 Erkannte Wuerfe gehen an https://<projekt>.supabase.co/rest/v1/erkannter_wurf als Erkenner ...
 ```
 
+**Umgestellt wird mit einer Kopie**, und `.env.test` bleibt daneben stehen:
+
+```
+Copy-Item erkennung\.env.prod erkennung\.env -Force
+```
+
+`erkennung/.env.test` ist seit dem 04.12. die Sicherung des Test-Zugangs — und
+mehr als das: Die Werkzeuge in `tools/` nehmen für ihr Test-Ziel **zuerst**
+`.env.test` und nur ersatzweise `.env`. Ohne das hieße „Ziel TEST" nach dem
+Umstellen still PROD, und ein Probewurf landete im laufenden Spiel. Gegen Prod
+proben geht seitdem mit `--prod` (am Ende der Befehlszeile), ohne irgendeine
+Konfigurationsdatei anzufassen.
+
 ### Was Schritt 0 gefunden hat (04.12.2026) — zwei Uhren
 
 Der Probelauf am Küchentisch lief durch: Erkennerliste sichtbar, Puls gelesen,

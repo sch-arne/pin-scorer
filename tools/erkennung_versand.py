@@ -39,13 +39,18 @@ MARKE = "ui-probe"
 # lokalen Arbeiten auf die Test-Datenbank. Wer gegen Prod probt, nimmt den Key aus
 # `erkennung/.env.prod` und sagt es mit `--prod`.
 ZIELE = {
-    "test": {"env": ".env", "db": ".db-test.env"},
-    "prod": {"env": ".env.prod", "db": ".db-prod.env"},
+    "test": {"env": (".env.test", ".env"), "db": ".db-test.env"},
+    "prod": {"env": (".env.prod",), "db": ".db-prod.env"},
 }
 
 
 def lies_env(wurzel: Path, ziel: str = "test") -> dict:
-    pfad = wurzel / "erkennung" / ZIELE[ziel]["env"]
+    # Das Test-Ziel nimmt `.env.test`, WENN es die Datei gibt, sonst `.env`. Grund:
+    # `erkennung/.env` ist die Datei, die der Erkenner am Spieltag liest -- sie wird vor
+    # dem Spiel auf Prod umgestellt. Ohne diese Ausweichdatei hiesse "Ziel TEST" danach
+    # still PROD, und die Probewuerfe landeten im laufenden Spiel.
+    kandidaten = [wurzel / "erkennung" / n for n in ZIELE[ziel]["env"]]
+    pfad = next((k for k in kandidaten if k.is_file()), kandidaten[-1])
     if not pfad.is_file():
         raise SystemExit(f"{pfad} fehlt -- dort steht der Erkenner-Login.")
     return dict(z.split("=", 1)
