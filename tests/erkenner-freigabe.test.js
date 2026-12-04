@@ -4,6 +4,7 @@ import {
   KEGEL_MIN, KEGEL_MAX, FENSTER_MS,
   erzeugeAufgabe, komplement, istAbgelaufen, restSekunden,
   pruefeZeile, besterBefund, kegelText,
+  verbindungGilt, VERBINDUNG_GILT_MS,
 } from '../js/logic/erkenner-freigabe.js';
 
 // Ein Zufall, der der Reihe nach vorgegebene Werte liefert — damit eine BESTIMMTE Aufgabe
@@ -155,4 +156,44 @@ test('kegelText bleibt überall gleich lesbar', () => {
   assert.equal(kegelText([3, 1, 2]), '1 · 2 · 3');
   assert.equal(kegelText([]), '—');
   assert.equal(kegelText(null), '—');
+});
+
+// ── Weitergeben an den naechsten Durchgang ───────────────────────────────────
+// Die drei Bedingungen aus `verbindungGilt` einzeln festgehalten: Jede verhindert einen
+// anderen Missbrauch, und wer eine davon streicht, soll hier scheitern.
+
+const nachweis = (f = {}) => ({
+  zeit: new Date(T0).toISOString(), weg: 'bild', bahn: 3, wettkampfId: 'wk-1', ...f,
+});
+
+test('verbindungGilt: derselbe Wettkampf, am selben Tag -- gilt', () => {
+  assert.equal(verbindungGilt(nachweis(), { wettkampfId: 'wk-1', jetzt: T0 + 3_600_000 }), true);
+});
+
+test('verbindungGilt: ein EINZELSPIEL erbt nichts', () => {
+  // Ohne Wettkampf-id gibt es keine Klammer, innerhalb derer der Nachweis weitergilt.
+  assert.equal(verbindungGilt(nachweis(), { wettkampfId: null, jetzt: T0 }), false);
+  assert.equal(verbindungGilt(nachweis({ wettkampfId: null }), { wettkampfId: null }), false);
+});
+
+test('verbindungGilt: ein ANDERER Wettkampf erbt nichts', () => {
+  // Sonst gaelte ein Nachweis aus Osnabrueck in Greven weiter.
+  assert.equal(verbindungGilt(nachweis(), { wettkampfId: 'wk-2', jetzt: T0 }), false);
+});
+
+test('verbindungGilt: nach einem Spieltag ist Schluss', () => {
+  const knapp = VERBINDUNG_GILT_MS - 1000;
+  assert.equal(verbindungGilt(nachweis(), { wettkampfId: 'wk-1', jetzt: T0 + knapp }), true);
+  assert.equal(verbindungGilt(nachweis(), { wettkampfId: 'wk-1', jetzt: T0 + VERBINDUNG_GILT_MS + 1000 }), false);
+});
+
+test('verbindungGilt: eine Zeit in der ZUKUNFT gilt nicht', () => {
+  // Eine verstellte Uhr soll den Nachweis nicht unbegrenzt verlaengern.
+  assert.equal(verbindungGilt(nachweis(), { wettkampfId: 'wk-1', jetzt: T0 - 60_000 }), false);
+});
+
+test('verbindungGilt: ohne Eintrag oder ohne Zeit -- nein', () => {
+  assert.equal(verbindungGilt(null, { wettkampfId: 'wk-1' }), false);
+  assert.equal(verbindungGilt({ weg: 'bild' }, { wettkampfId: 'wk-1' }), false);
+  assert.equal(verbindungGilt(nachweis({ zeit: 'keine Zeit' }), { wettkampfId: 'wk-1' }), false);
 });

@@ -11,7 +11,7 @@
 //   - Holz je Satz = Summe Teilsaetze; Spieler-Gesamt ueber alle Saetze
 //   - Satz-Status pending/live/done, Bahn je Satz aus bahnplan
 
-import { getActiveGame, getGame, saveGame, saveErfassung, setGameStatus, getStandardbilder, saveStandardbilder, getSettings, saveSettings, getWettkampf, getWettkampfGames, saveWettkampf } from '../store.js';
+import { getActiveGame, getGame, saveGame, saveErfassung, setGameStatus, getStandardbilder, saveStandardbilder, getSettings, saveSettings, getWettkampf, getWettkampfGames, saveWettkampf, getErkVerbindungen, saveErkVerbindung, loescheErkVerbindung } from '../store.js';
 import { UNMOUNT_EVENT, navigate } from '../router.js';
 import { esc, fehlerText, relZeit } from '../util.js';
 import { revealCodeHtml, wireRevealCodes } from '../reveal-code.js';
@@ -26,10 +26,11 @@ import { teamUebersichtSection } from './wettkampf-teams.js';
 import { oeffneGrafikMenue } from './grafik-panel.js';
 import { buildSportwinnerPush } from '../logic/sportwinner-ergebnis.js';
 import { buildKonflikte } from '../logic/sportwinner-konflikte.js';
-import { MODUS, verarbeite } from '../logic/erkennung-strom.js';
+import { MODUS, verarbeite, modusFuerBahn } from '../logic/erkennung-strom.js';
 import { bahnFuerLane, erkennerFuerBahn } from '../logic/erkennung-zuordnung.js';
 import {
   erzeugeAufgabe, besterBefund, istAbgelaufen, restSekunden, kegelText, komplement,
+  verbindungGilt,
 } from '../logic/erkenner-freigabe.js';
 import { holeTagNachweis } from './erkenner-tag.js';
 import {
@@ -711,9 +712,11 @@ export function spielLaufendView() {
   // und damit das Holen und Verarbeiten jeder Zeile läuft. Eine Prüfung nur in der
   // Oberfläche wäre eine Zusage, die der Datenpfad nicht einhält.
   function erkModus(bahn) {
-    if (!erkFuer(bahn)) return MODUS.AUS;
-    if (!erkVerbindung(bahn)) return MODUS.AUS;
-    return state.erkModus[String(bahn)] === MODUS.AUS ? MODUS.AUS : MODUS.AUTOMATIK;
+    return modusFuerBahn({
+      erkenner: erkFuer(bahn),
+      verbunden: !!erkVerbindung(bahn),
+      gespeichert: state.erkModus[String(bahn)],
+    });
   }
   const erkBahnen = () => gameLanes().filter((b) => erkModus(b) !== MODUS.AUS);
   const erkHinweiseFuer = (bahn) => state.erkHinweise.filter((h) => h.bahn === bahn);
@@ -908,6 +911,7 @@ export function spielLaufendView() {
       // Kein Erkenner? Dann bleibt `erkMod` trotzdem geladen: Die Bahneinstellung bietet
       // „Telefon als Erkenner" an, und dafür braucht sie das Backend.
       if (!erkListe.length) { render(); return; }
+      erkVerbindungErben();
       erkTagEinlösen();
       erkStichtag(gameLanes().filter((b) => !!erkFuer(b)));
       await erkHolen();
@@ -947,6 +951,34 @@ export function spielLaufendView() {
     erkMod.erkennerPuls(erkListe.map((e) => e.id))
       .then((p) => { erkPuls = p || {}; render(); })
       .catch(() => {});
+  }
+
+  // Den Ortsnachweis eines frueheren Durchgangs desselben Wettkampfs uebernehmen. Die Regel,
+  // WANN das zulaessig ist, steht als reine Logik in `verbindungGilt` — hier nur der Betrieb.
+  //
+  // Der geerbte Durchgang startet auf AUS, und das ist der Kern: Geerbt wird der NACHWEIS
+  // („dieses Geraet war an der Anlage"), nicht das Scharfschalten. Eingeschaltet wird beim
+  // Anspiel, und erst das setzt den Stichtag — sonst zoege der neue Durchgang alles herein,
+  // was zwischen den Durchgaengen aufgezeichnet wurde (Einspielwuerfe).
+  function erkVerbindungErben() {
+    if (!game.wettkampfId) return;
+    const gespeichert = getErkVerbindungen();
+    let neu = false;
+    erkListe.forEach((e) => {
+      if (state.erkVerbindung[e.id]) return;   // dieser Durchgang hat schon einen eigenen
+      const v = gespeichert[e.id];
+      if (!verbindungGilt(v, { wettkampfId: game.wettkampfId })) return;
+      state.erkVerbindung[e.id] = { ...v, geerbt: true };
+      gameLanes().forEach((b) => {
+        const f = erkFuer(b);
+        if (!f || f.id !== e.id) return;
+        // Vorgabe AUS, aber nur als VORGABE: Wer im Hub schon eingeschaltet hat, bevor er
+        // den Durchgang oeffnet, soll das beim Oeffnen nicht wieder verlieren.
+        if (state.erkModus[String(b)] == null) state.erkModus[String(b)] = MODUS.AUS;
+      });
+      neu = true;
+    });
+    if (neu) persistLocalOnly();
   }
 
   // Hat jemand gerade den Aufkleber an der Bahn angetippt? Dann liegt der Nachweis im
@@ -1062,18 +1094,39 @@ export function spielLaufendView() {
     // das ist der Riegel, der hält: Am 04.12.2026 stand die Nachweis-Zeile nach einem
     // Neuladen als fünfter Wurf im Satz, weil der Stichtag zwei verschiedene Uhren
     // verglich (siehe ERK_UHR_KULANZ_MS) -- eine id vergleicht keine Uhren.
-    if (erkMod && nachweisZeile && nachweisZeile.id != null) {
-      erkMod.verwerfen(nachweisZeile.id, 'Ortsnachweis, kein Wurf des Spiels')
-        .catch(() => {});
+    if (nachweisZeile && nachweisZeile.id != null) {
+      if (erkMod) {
+        erkMod.verwerfen(nachweisZeile.id, 'Ortsnachweis, kein Wurf des Spiels')
+          .catch(() => {});
+      }
+      // Und SOFORT auch hier, ohne auf die Datenbank zu warten. Der Vermerk oben ist ein
+      // Versprechen fuer spaeter; bis er steht, liefert `offeneWuerfe` die Zeile weiter
+      // aus -- am 04.12.2026 stand der Nachweis-Wurf deshalb als Wurf 1 im Satz, obwohl
+      // der Vermerk unterwegs war. `erkGesehenBis` ist genau der Riegel dafuer: Was
+      // darunter liegt, wird weder geholt noch eingeordnet.
+      if (nachweisZeile.id > erkGesehenBis) erkGesehenBis = nachweisZeile.id;
+      erkPuffer = erkPuffer.filter((z) => z.id !== nachweisZeile.id);
     }
     const jetzt = new Date().toISOString();
     state.erkVerbindung[erkennerId] = { zeit: jetzt, weg, bahn };
+    // Zusaetzlich geraetelokal merken, damit die folgenden Durchgaenge dieses Wettkampfs
+    // den Nachweis erben koennen (`erkVerbindungErben`). Ausserhalb eines Wettkampfs wird
+    // er zwar auch abgelegt, aber nie uebernommen — `verbindungGilt` verlangt die id.
+    saveErkVerbindung(erkennerId, {
+      zeit: jetzt, weg, bahn, wettkampfId: game.wettkampfId || null,
+    });
     // Stichtag NEU setzen, für jede Bahn dieses Erkenners: Was vor dem Verbinden
     // aufgezeichnet wurde, gehört nicht ins Spiel — die Nachweis-Würfe zuerst, und
     // dasselbe gilt für Einspielwürfe. Je Erkenner und nicht nur für die geprüfte Bahn,
     // weil die Verbindung je Erkenner gilt (siehe `erkVerbindung`).
     gameLanes().forEach((b) => {
-      if (erkFuer(b) && erkFuer(b).id === erkennerId) state.erkAb[String(b)] = jetzt;
+      if (!erkFuer(b) || erkFuer(b).id !== erkennerId) return;
+      state.erkAb[String(b)] = jetzt;
+      // Und wieder EIN. Wer den Ortsnachweis fuehrt, steht an der Bahn und faengt an --
+      // ein zuvor gespeichertes "Aus" (aus `erkTrennen` oder einem Durchgang davor) darf
+      // ihn nicht stumm bleiben lassen. Das Erben eines Nachweises laesst das Aus dagegen
+      // stehen: Dort hat niemand etwas bestaetigt (siehe `erkVerbindungErben`).
+      delete state.erkModus[String(b)];
     });
     erkFrei = null;
     persistLocalOnly();
@@ -1089,6 +1142,9 @@ export function spielLaufendView() {
     const e = erkFuer(bahn);
     if (!e) return;
     delete state.erkVerbindung[e.id];
+    // Auch aus dem geraetelokalen Speicher: Wer trennt, hat einen Verdacht — der naechste
+    // Durchgang soll ihn nicht stillschweigend wieder erben.
+    loescheErkVerbindung(e.id);
     gameLanes().forEach((b) => {
       if (erkFuer(b) && erkFuer(b).id === e.id) state.erkModus[String(b)] = MODUS.AUS;
     });
@@ -1384,7 +1440,9 @@ export function spielLaufendView() {
       tag: `über den Aufkleber an Bahn ${v.bahn} um ${erkUhr(v.zeit)}`,
       egal: `nur Lebenszeichen, kein Bildbeweis (Bahn ${v.bahn}, ${erkUhr(v.zeit)})`,
     };
-    const guete = GUETE[v.weg] || GUETE.egal;
+    // Geerbt heisst: in DIESEM Durchgang hat niemand etwas nachgewiesen. Das gehoert
+    // dazugeschrieben, sonst liest sich eine uebernommene Verbindung wie eine frische.
+    const guete = (GUETE[v.weg] || GUETE.egal) + (v.geerbt ? ', aus einem früheren Durchgang' : '');
     return `
       <div class="erf-erk">
         ${erkKopf(e)}

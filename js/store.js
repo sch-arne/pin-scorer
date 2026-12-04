@@ -16,6 +16,10 @@ const KEY_STANDARDBILDER = 'pins-scorer:standardbilder';
 const KEY_SETTINGS = 'pins-scorer:settings';
 const KEY_WETTKAEMPFE = 'pins-scorer:wettkaempfe';
 const KEY_ACTIVE_WK = 'pins-scorer:active-wettkampf';
+// Ortsnachweise dieses GERAETS je Erkenner. Bewusst NICHT im Wettkampf und nicht im Spiel:
+// Beide werden geteilt, und ein geteilter Nachweis waere keiner mehr (siehe
+// `verbindungGilt` in logic/erkenner-freigabe.js).
+const KEY_ERK_VERBINDUNG = 'pins-scorer:erk-verbindungen';
 
 // App-Einstellungen: global, spieluebergreifend. Neue Optionen einfach hier als
 // Default ergaenzen — getSettings mischt sie ueber gespeicherte Werte.
@@ -163,6 +167,29 @@ export function getActiveWettkampf() {
 // auf eine Liste von Bildern; jedes Bild ist ein sortiertes Array der GEFALLENEN Kegel-Nummern
 // (1-9). Wird beim Erfassen als Schnellauswahl-Pop-up nach dem Tippen einer Zahl angeboten
 // und in den Einstellungen gepflegt. Absichtlich getrennt von den Spielen -> bleibt erhalten.
+// ── Ortsnachweise, geraetelokal ───────────────────────────────────────────────
+// { [erkennerId]: { zeit, weg, bahn, wettkampfId } } — wann, wie und an welcher Bahn der
+// Nachweis gefuehrt wurde, und zu welchem Wettkampf er gehoert. Ob er noch gilt, entscheidet
+// `verbindungGilt`; dieser Speicher haelt nur fest, was war.
+export function getErkVerbindungen() {
+  const v = read(KEY_ERK_VERBINDUNG, {});
+  return v && typeof v === 'object' ? v : {};
+}
+
+export function saveErkVerbindung(erkennerId, eintrag) {
+  if (!erkennerId) return false;
+  const alle = getErkVerbindungen();
+  alle[erkennerId] = eintrag;
+  return write(KEY_ERK_VERBINDUNG, alle);
+}
+
+export function loescheErkVerbindung(erkennerId) {
+  const alle = getErkVerbindungen();
+  if (!(erkennerId in alle)) return false;
+  delete alle[erkennerId];
+  return write(KEY_ERK_VERBINDUNG, alle);
+}
+
 export function getStandardbilder() {
   // Erststart (Key wurde noch nie geschrieben): Werksvoreinstellung seeden und
   // persistieren. Ein absichtlich geleertes "{}" wurde geschrieben -> wird respektiert
