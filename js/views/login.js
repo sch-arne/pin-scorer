@@ -7,7 +7,7 @@
 // Account-Funktionen brauchen Netz).
 
 import { navigate } from '../router.js';
-import { esc } from '../util.js';
+import { esc, relZeit } from '../util.js';
 
 export function spielerView() {
   const root = document.createElement('div');
@@ -388,21 +388,6 @@ function renderDanger(auth, host, msg) {
       }
     });
   });
-}
-
-// Grobe relative Zeitangabe für „zuletzt aktiv".
-function relZeit(iso) {
-  const t = Date.parse(iso);
-  if (!t) return '–';
-  const s = Math.max(0, (Date.now() - t) / 1000);
-  if (s < 60) return 'gerade eben';
-  const min = Math.floor(s / 60);
-  if (min < 60) return `vor ${min} Min`;
-  const std = Math.floor(min / 60);
-  if (std < 24) return `vor ${std} Std`;
-  const tage = Math.floor(std / 24);
-  if (tage < 30) return `vor ${tage} Tag${tage === 1 ? '' : 'en'}`;
-  return new Date(t).toLocaleDateString('de-DE');
 }
 
 function errText(e) { return String((e && e.message) || e); }

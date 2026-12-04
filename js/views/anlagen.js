@@ -111,11 +111,24 @@ async function renderList(ctx) {
       <div class="anl-actions">
         <button type="button" class="acc-link" data-act="edit">Bearbeiten</button>
         <button type="button" class="acc-link" data-act="bahnen">Bahnen</button>
+        <button type="button" class="acc-link" data-act="erkenner">👁 Erkenner</button>
       </div>` : '<span class="anl-badge">fremd</span>'}`;
 
     if (a.mein) {
       li.querySelector('[data-act="edit"]').addEventListener('click', () => renderEditStamm(ctx, a));
       li.querySelector('[data-act="bahnen"]').addEventListener('click', () => renderBahnen(ctx, a));
+      // Die Erkenner-Verwaltung liegt in einer eigenen Datei und wird lazy geladen: Sie
+      // braucht ohnehin eine Verbindung, und wer nur eine Anlage umbenennt, soll ihren Code
+      // nicht mitladen.
+      li.querySelector('[data-act="erkenner"]').addEventListener('click', async () => {
+        const msgEl = body.querySelector('#anl-msg');
+        try {
+          const view = await import('./anlagen-erkenner.js');
+          view.renderErkenner(ctx, a, () => renderList(ctx));
+        } catch (e) {
+          if (msgEl) msgEl.textContent = 'Die Erkenner-Verwaltung konnte nicht geladen werden.';
+        }
+      });
     }
     ul.appendChild(li);
   }

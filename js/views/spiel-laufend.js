@@ -13,7 +13,7 @@
 
 import { getActiveGame, getGame, saveGame, saveErfassung, setGameStatus, getStandardbilder, saveStandardbilder, getSettings, saveSettings, getWettkampf, getWettkampfGames, saveWettkampf } from '../store.js';
 import { UNMOUNT_EVENT, navigate } from '../router.js';
-import { esc, fehlerText } from '../util.js';
+import { esc, fehlerText, relZeit } from '../util.js';
 import { revealCodeHtml, wireRevealCodes } from '../reveal-code.js';
 import { teilsatzRanges } from '../logic/teilsaetze.js';
 import { computeGameStats } from '../logic/statistik.js';
@@ -26,6 +26,12 @@ import { teamUebersichtSection } from './wettkampf-teams.js';
 import { oeffneGrafikMenue } from './grafik-panel.js';
 import { buildSportwinnerPush } from '../logic/sportwinner-ergebnis.js';
 import { buildKonflikte } from '../logic/sportwinner-konflikte.js';
+import { MODUS, verarbeite } from '../logic/erkennung-strom.js';
+import { bahnFuerLane, erkennerFuerBahn } from '../logic/erkennung-zuordnung.js';
+import {
+  erzeugeAufgabe, besterBefund, istAbgelaufen, restSekunden, kegelText, komplement,
+} from '../logic/erkenner-freigabe.js';
+import { holeTagNachweis } from './erkenner-tag.js';
 import {
   getBruecke, pushErgebnis, holeStatus, holeSportwinnerLive, brueckeStatusInfo, brueckePushText,
 } from '../backend/sw-bruecke.js';
@@ -34,7 +40,7 @@ import {
   abraeumScan, abraeumStateBefore, volleKranz,
 } from '../logic/abraeumen.js';
 import { teilsatzStats, satzHolz, satzStatus, satzWurfCount, satzOverrideAktiv } from '../logic/holz.js';
-import { computeBahnState as computeBahnStatePure } from '../logic/bahnwechsel.js';
+import { computeBahnState as computeBahnStatePure, laneOf as laneOfPure } from '../logic/bahnwechsel.js';
 
 const MODUS_LABEL = { volle: 'Volle', abraeumen: 'Abräumen', 'kranz-abraeumen': 'Kranz-Abräumen', gesamt: 'Satz gesamt' };
 // Kurzform der Teilsatz-Beschreibung für die Wurfzeile (gleich lang -> gleiche Breite).
@@ -132,11 +138,28 @@ function initErfassung(c) {
   return {
     aktiverSpieler: 0,
     aktiverSatz: 0,
+    // Wurferkennung, je Bahnnummer: Schalterstellung ('aus'/'automatik') und Stichtag
+    // (ISO-Zeit -- nur was danach aufgezeichnet wurde, zaehlt). `erkHinweise` sammelt,
+    // was NICHT eingetragen wurde.
+    erkModus: {},
+    erkAb: {},
+    erkHinweise: [],
+    // Welche Erkenner sind VERBUNDEN -- je Erkenner-id { zeit, weg, bahn }. Vor der
+    // Verbindung bleibt die Erkennung aus, auch wenn ein Gerät an der Bahn hängt: Erst der
+    // Ortsnachweis sagt, dass jemand davorsteht und die Kamera auf die richtige Tafel
+    // zeigt (js/logic/erkenner-freigabe.js). JE ERKENNER und nicht je Bahn -- wer vor Ort
+    // steht, steht vor der ganzen Anlage; `bahn` merkt nur, WO geprüft wurde.
+    erkVerbindung: {},
     bloecke: c.spielerListe.map(() =>
       Array.from({ length: c.saetze }, () => ({
         wuerfe: [],
         kegel: [], // je Wurf ein Array der gefallenen Kegel-Nummern (1-9)
         koenig: [], // je Wurf: König (5) steht danach noch? (nur Kranz-Abräumen, per Langdruck)
+        erkannt: [], // je Wurf: id der Zeile in `erkannter_wurf` (Kamera) oder null (getippt)
+        // je Wurf: Platz, den die Tafelnummer aufgerissen hat und den noch niemand
+        // gefuellt hat. Steht als 0 Holz im Satz (das faelscht die Summe nicht) und ist
+        // als offen gekennzeichnet, damit es niemand fuer einen echten Fehlwurf haelt.
+        luecke: [],
         overrides: c.teilsaetze.map(() => null),
         done: false,
       }))),
@@ -144,11 +167,29 @@ function initErfassung(c) {
 }
 
 // Bestehenden Stand an die aktuelle Konfiguration angleichen (robust gegen Aenderungen).
+//
+// ACHTUNG, STOLPERSTELLE: Diese Funktion baut jeden Block aus FESTEN Feldern neu auf.
+// Das ist Absicht -- so uebersteht der Stand Aenderungen an Saetzen, Wuerfen und
+// Teilsaetzen. Es heisst aber auch: Ein neues Feld JE WURF muss hier mitgefuehrt werden,
+// sonst ist es nach dem naechsten Oeffnen des Spiels weg, waehrend es in der Datenbank
+// noch steht. Bei `erkannt` ist genau das passiert und erst in der Oberflaeche aufgefallen.
 function normalizeErfassung(e, c) {
   const base = initErfassung(c);
   if (!e || !Array.isArray(e.bloecke)) return base;
   base.aktiverSpieler = Math.min(e.aktiverSpieler || 0, c.spielerListe.length - 1);
   base.aktiverSatz = Math.min(e.aktiverSatz || 0, c.saetze - 1);
+  // Die Erkennungs-Einstellungen gehoeren zum SPIEL, nicht zum Wurf, und muessen hier
+  // genauso mitgefuehrt werden (siehe den Hinweis ueber dieser Funktion). Der Stichtag ist
+  // dabei der wichtigste: Wuerde er beim Oeffnen neu gesetzt, zaehlte nach jedem Neuladen
+  // nur noch, was ab DANN aufgezeichnet wurde -- die Wuerfe der letzten Minuten waeren weg.
+  if (e.erkModus && typeof e.erkModus === 'object') base.erkModus = { ...e.erkModus };
+  if (e.erkAb && typeof e.erkAb === 'object') base.erkAb = { ...e.erkAb };
+  if (Array.isArray(e.erkHinweise)) base.erkHinweise = e.erkHinweise.slice();
+  // Die Verbindung gehoert dazu: Ohne sie waere nach jedem Neuladen ein neuer Ortsnachweis
+  // faellig -- mitten im Spiel, an der Bahn, wo niemand Zeit dafuer hat.
+  if (e.erkVerbindung && typeof e.erkVerbindung === 'object') {
+    base.erkVerbindung = { ...e.erkVerbindung };
+  }
   base.bloecke = base.bloecke.map((satzArr, sp) => satzArr.map((blk, st) => {
     const old = e.bloecke[sp] && e.bloecke[sp][st];
     if (!old) return blk;
@@ -164,6 +205,16 @@ function normalizeErfassung(e, c) {
         return defaultKegel(w);              // fehlend -> aus Holzzahl ableiten
       }),
       koenig: wuerfe.map((_, k) => !!oldKoenig[k]),
+      // Herkunft je Wurf (Kamera-Zeile oder null). Mitgefuehrt wie `koenig`, auf die
+      // Wurfliste ausgerichtet -- ein verschobener Index zeigte sonst auf den falschen Wurf.
+      erkannt: wuerfe.map((_, k) => {
+        const id = Array.isArray(old.erkannt) ? old.erkannt[k] : null;
+        return id != null ? id : null;
+      }),
+      // Offene Plaetze aus der Tafelnummer -- aus demselben Grund mitgefuehrt wie `erkannt`:
+      // Ohne das saehe ein nachzutragender Platz nach dem naechsten Oeffnen wie ein
+      // gewollter Fehlwurf aus, und niemand wuesste mehr, dass dort etwas fehlt.
+      luecke: wuerfe.map((_, k) => !!(Array.isArray(old.luecke) && old.luecke[k])),
       overrides: c.teilsaetze.map((_, i) => (old.overrides && old.overrides[i] != null ? old.overrides[i] : null)),
       // Satz-Ergebnis ohne Teilsatz-Aufteilung (Web-Import) mitnehmen — sonst waere das Holz
       // eines importierten Spiels beim ersten Oeffnen weg.
@@ -430,9 +481,12 @@ export function spielLaufendView() {
     return linked && !!syncMod && syncMod.istFremdAktiv(ownerOf(sp), meGeraet);
   }
   // Sperr-Feedback für die mutierenden Aktionen. true = darf bearbeiten.
-  function guardEdit() {
-    if (canEdit(state.aktiverSpieler)) return true;
-    const o = ownerOf(state.aktiverSpieler);
+  // Ohne Argument gilt der aktive Spieler — so rufen es alle Bedienelemente. Mit Argument
+  // prüft es einen BESTIMMTEN Spieler; das braucht addWurfAn, weil ein erkannter Wurf nicht
+  // zwingend den gerade angezeigten Spieler trifft.
+  function guardEdit(sp = state.aktiverSpieler) {
+    if (canEdit(sp)) return true;
+    const o = ownerOf(sp);
     toast(o && o.besitzer ? '🔒 Wird auf anderem Gerät erfasst' : 'Bahn frei — erst „Übernehmen"');
     return false;
   }
@@ -485,6 +539,11 @@ export function spielLaufendView() {
     if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
     if (zpollTimer) { clearInterval(zpollTimer); zpollTimer = null; }
     if (unsub) { try { unsub(); } catch (e) {} unsub = null; }
+    if (erkUnsub) { try { erkUnsub(); } catch (e) {} erkUnsub = null; }
+    // Der Takt des Ortsnachweises. Ohne dieses Abräumen fragte er nach dem Verlassen der
+    // Ansicht alle drei Sekunden weiter — im Hintergrund, für eine Bahn, die niemand mehr
+    // ansieht.
+    if (erkFreiTimer) { clearInterval(erkFreiTimer); erkFreiTimer = null; }
     clearTimeout(bpushTimer);
     clearInterval(bstatusTimer);
     clearInterval(swKonfliktTimer);
@@ -549,6 +608,865 @@ export function spielLaufendView() {
     await poll();
     zpollTimer = setInterval(poll, 2500);
   }
+  // ── Wurferkennung: die Kamera an der Bahn schreibt mit ───────────────────────
+  //
+  // Der Weg einer Zeile:
+  //   `erkannter_wurf` (geschrieben vom Rechner an der Bahn, siehe erkennung/)
+  //     → backend/erkennung.js  holt sie und abonniert neue
+  //     → logic/erkennung-strom.js  ordnet ein: Reihenfolge, Entdopplung, Puffer
+  //     → addWurfAn  trägt sie ein — denselben Weg wie ein getippter Wurf
+  //     → zuordnen()  schreibt den Verweis zurück (satz_block_id + wurf_index)
+  //
+  // VIER ENTSCHEIDUNGEN, die man hier sehen muss:
+  //
+  // 1. KEINE VORSCHLAGSLISTE. Ein erkannter Wurf geht in den Satz, Korrektur wie bei jedem
+  //    getippten Wurf. Was die Zuordnung nicht sicher entscheiden kann, wird trotzdem
+  //    eingetragen und trägt einen HINWEIS (unten an der Bahn) — nur ein Wurf, den die
+  //    Erfassung selbst ablehnt, bleibt draußen. Die Oberfläche hat deshalb keine Liste zu
+  //    bestätigender Würfe, sondern eine Liste dessen, was NICHT geklappt hat.
+  //
+  // 2. NUR BEI EINEM GETEILTEN SPIEL. Der Verweis zurück braucht die id der Satz-Zeile, und
+  //    die gibt es nur in der Datenbank. Ohne diesen Verweis käme dieselbe Zeile nach jedem
+  //    Neuladen erneut und stünde doppelt im Satz. Ein rein lokales Spiel kann die Erkennung
+  //    deshalb nicht nutzen — die Bahneinstellung sagt das auch so.
+  //
+  // 3. EIN STICHTAG JE BAHN (`state.erkAb`). Einspielwürfe sehen für die Kamera aus wie
+  //    Würfe; die Erkennung trennt das nicht, ein Mensch mit einem Blick auf die Bahn schon.
+  //    Also gilt: Alles, was VOR dem Einschalten aufgezeichnet wurde, bleibt liegen. Wer die
+  //    Erkennung beim Anspiel einschaltet, hat das Problem nicht. Der Griff „Erkannte Würfe
+  //    dieses Satzes verwerfen" ist das Netz darunter, nicht der Schutz.
+  //
+  // 4. JE BAHN GETRENNT (`state.erkModus`). Ein Erkenner hängt an einer Bahn. Auf Bahn 2
+  //    kann die Kamera mitschreiben, während auf Bahn 3 von Hand erfasst wird — und ein
+  //    Erkenner, den es für eine Bahn nicht gibt, hat dort auch keinen Schalter.
+  //
+  // 5. ERST VERBINDEN, DANN STARTEN (`state.erkVerbindung`). Ein Erkenner hat keinen Ein-
+  //    und keinen Ausgang; niemand kann an ihm etwas drücken. Deshalb beweist man vor dem
+  //    Start, dass man an der Bahn steht: Die App gibt ein zufälliges Kegelbild vor, wer
+  //    vor Ort ist stellt es (oder wirft einmal), und die Kamera meldet es. Das prüft in
+  //    einem Zug drei Dinge — jemand ist da, das Gerät läuft, und die BAHNZUORDNUNG stimmt.
+  //    Letzteres ist der eigentliche Gewinn: Zählt Kegel_CV die Tafeln von links, sitzt auf
+  //    den Bahnen 2–5 jede Zuordnung um eins daneben, und auffallen würde das sonst erst
+  //    beim Vergleich der Ergebnisse — nach dem Spiel. Die Logik dazu steht in
+  //    logic/erkenner-freigabe.js, die Verbindung gilt JE ERKENNER (wer vor Ort steht, steht
+  //    vor der ganzen Anlage) und überlebt ein Neuladen.
+  let erkMod = null;                 // lazy geladenes backend/erkennung.js
+  let erkListe = [];                 // Erkenner dieser Anlage + meine mobilen (aus der DB)
+  let erkUnsub = null;               // Realtime abmelden
+  let erkGesehenBis = 0;             // höchste verarbeitete Zeilen-id (nur im Speicher)
+  let erkPuffer = [];                // Zeilen, die auf ihren Platz warten
+  let erkUngebunden = [];            // eingetragen, aber der Verweis fehlt noch
+  let erkBild = null;                // offener Beleg: { wurfId, daten|null, fehler }
+  let erkFrei = null;                // offener Ortsnachweis (siehe erkVerbindeStart)
+  let erkFreiTimer = null;           // sein Takt: nachsehen, ob die Zeile schon da ist
+  let erkPuls = {};                  // Lebenszeichen je Erkenner-id (aus erkenner_puls)
+  let erkKopplung = null;            // frischer Kopplungscode eines mobilen Erkenners
+  const erkBlockIds = {};            // "sp:st" -> satz_block.id
+
+  const ERK_HINWEISE_MAX = 20;       // mehr als das liest niemand mehr
+  const ERK_UNGEBUNDEN_MAX = 50;
+  const ERK_FREI_TAKT_MS = 3000;     // wie oft nach der Nachweis-Zeile gesehen wird
+
+  // UHRENVERSATZ. Der Stichtag ist eine Zeit DIESES Geräts, `recorded_at` eine Zeit der
+  // DATENBANK -- zwei Uhren, und sie gehen nicht gleich. Am 04.12.2026 gemessen: der
+  // Postgres-Server lief 5,9 s VOR diesem Rechner (dreimal gemessen, 5,863-5,883 s).
+  // Geht die eigene Uhr VOR, fällt die gefährliche Richtung an: Die ersten echten
+  // Würfe nach dem Einschalten liegen dann rechnerisch vor dem Stichtag und werden
+  // STILL verschluckt -- es sieht aus wie "die Erkennung kommt nicht". Dagegen diese
+  // Kulanz. Sie kostet nur, was in den letzten Sekunden VOR dem Verbinden geworfen wurde,
+  // und der Nachweis-Wurf selbst ist davon unabhaengig (er wird in der Datenbank
+  // vermerkt, siehe `erkVerbinde`).
+  const ERK_UHR_KULANZ_MS = 15000;
+
+  // Diese vier leben im gespeicherten Zustand, damit sie ein Neuladen überstehen: der
+  // Stichtag wäre sonst nach jedem Reload „jetzt" (und die Erkennung stumm), ein Hinweis
+  // auf einen verlorenen Wurf wäre genau dann weg, wenn man ihn braucht, und ein neuer
+  // Ortsnachweis wäre mitten im Spiel fällig — an der Bahn, wo niemand Zeit dafür hat.
+  if (!state.erkModus || typeof state.erkModus !== 'object') state.erkModus = {};
+  if (!state.erkAb || typeof state.erkAb !== 'object') state.erkAb = {};
+  if (!Array.isArray(state.erkHinweise)) state.erkHinweise = [];
+  if (!state.erkVerbindung || typeof state.erkVerbindung !== 'object') state.erkVerbindung = {};
+
+  const erkMoeglich = () => !zuschauer && linked && !!game.remoteId && !!c.anlageId;
+  const erkFuer = (bahn) => erkennerFuerBahn(erkListe, bahn);
+
+  // Ist der Erkenner dieser Bahn verbunden? Das ist die Frage vor dem Schalter.
+  //
+  // Nachgeschlagen wird über die Erkenner-id, nicht über die Bahn: Ein Nachweis an Bahn 3
+  // verbindet dasselbe Gerät auch für Bahn 4 — es ist eine Kamera, und wer vor ihr stand,
+  // stand vor der Anlage. Welche Bahn geprüft wurde, steht in `bahn` und wird angezeigt:
+  // getestet ist die Bahnzuordnung nur dort.
+  function erkVerbindung(bahn) {
+    const e = erkFuer(bahn);
+    if (!e) return null;
+    const v = state.erkVerbindung[e.id];
+    return v && v.zeit ? v : null;
+  }
+
+  // Der Schalter kennt zwei Stellungen. MODUS.VORSCHLAG bleibt im Strom bestehen (und ist
+  // dort geprüft), hat hier aber keine Oberfläche: Es gibt keine Liste, in der ein Vorschlag
+  // landen könnte. Ein alter gespeicherter Wert fällt deshalb auf Automatik zurück.
+  //
+  // OHNE VERBINDUNG IMMER AUS — und zwar hier, an der einen Stelle, über die `erkBahnen`
+  // und damit das Holen und Verarbeiten jeder Zeile läuft. Eine Prüfung nur in der
+  // Oberfläche wäre eine Zusage, die der Datenpfad nicht einhält.
+  function erkModus(bahn) {
+    if (!erkFuer(bahn)) return MODUS.AUS;
+    if (!erkVerbindung(bahn)) return MODUS.AUS;
+    return state.erkModus[String(bahn)] === MODUS.AUS ? MODUS.AUS : MODUS.AUTOMATIK;
+  }
+  const erkBahnen = () => gameLanes().filter((b) => erkModus(b) !== MODUS.AUS);
+  const erkHinweiseFuer = (bahn) => state.erkHinweise.filter((h) => h.bahn === bahn);
+
+  function erkNotiere(bahn, text) {
+    // Denselben Befund nicht zweimal hintereinander: Eine Kamera, die sich verschluckt,
+    // tut das oft mehrfach, und zehn gleiche Zeilen verdecken die anderen.
+    const letzter = state.erkHinweise.find((h) => h.bahn === bahn);
+    if (letzter && letzter.text === text) return;
+    state.erkHinweise.unshift({ bahn, text, zeit: new Date().toISOString() });
+    if (state.erkHinweise.length > ERK_HINWEISE_MAX) {
+      state.erkHinweise.length = ERK_HINWEISE_MAX;
+    }
+  }
+
+  // Alle Zeilen-ids, die schon in einem Satz stehen. Der Riegel, der einen Neustart
+  // überlebt — siehe `schonImSatz` in logic/erkennung-strom.js.
+  function erkIdsImSatz() {
+    const ids = new Set();
+    state.bloecke.forEach((arr) => arr.forEach((b) => {
+      if (Array.isArray(b.erkannt)) b.erkannt.forEach((id) => { if (id != null) ids.add(id); });
+    }));
+    return ids;
+  }
+
+  // Die Brücke zum Strom: eintragen wie ein getippter Wurf.
+  //
+  // `melde` fängt die Begründung ab, mit der die Erfassung ablehnt, statt sie als Toast zu
+  // zeigen — bei einem Wurf, der alle 15 Minuten erneut versucht wird, wäre das Geblinke
+  // ohne Nutzen. Die Begründung wird an `e.grund` gehängt, weil der Strom genau dieses
+  // Objekt in seine `abgelehnt`-Liste legt und wir den Grund dort brauchen.
+  function erkUebernehmen(e, zeile) {
+    const ok = addWurfAn({
+      sp: e.ziel.sp,
+      st: e.ziel.st,
+      pins: e.holz,
+      // kegel == null heißt „rechne das Bild selbst aus" (wie beim Tippen), nicht
+      // „keine Kegel" — deshalb undefined und nicht null an addWurfAn.
+      kegel: e.kegel == null ? undefined : e.kegel,
+      koenigFlag: e.koenigFlag,
+      // Der Platz aus der Zuordnung, nicht "ans Ende": Bei fehlender Tafelnummer ist das
+      // ohnehin derselbe, bei vorhandener ist es der Unterschied, um den es geht.
+      anIndex: e.ziel.idx,
+      erkanntVon: zeile && zeile.id != null ? zeile.id : null,
+      // Eine ABLEHNUNG schlaegt jeden Hinweis. Stand in `grund` schon ein Hinweis zur
+      // Platzierung ("Tafel zeigte Wurf 20, hier war erst Platz 19"), wuerde er sonst als
+      // Ablehnungsgrund in die Datenbank geschrieben -- und dort staende, der Wurf sei
+      // wegen der Tafelnummer draussen geblieben, obwohl die Erfassung ihn aus einem ganz
+      // anderen Grund nicht annahm ("8 Holz, aber es stand nur 1 Kegel"). Genau so ist es
+      // am 12.11.2026 beim Abspielen der Aufzeichnung passiert.
+      melde: (txt) => { e.grund = txt || e.grund; },
+    });
+    return ok;
+  }
+
+  // Einen eingetragenen Wurf mit seiner Zeile in der Datenbank verknüpfen.
+  // Scheitert es (die Satz-Zeile ist noch nicht hochgeschrieben, keine Verbindung), kommt
+  // der Wurf in `erkUngebunden` und wird beim nächsten Durchgang erneut versucht. Dass der
+  // Wurf IM SATZ steht, hängt nicht daran — nur der Verweis fehlt dann noch.
+  async function erkBinde(eintrag) {
+    const { zeile, entscheidung } = eintrag;
+    if (!erkMod || !linked || !game.remoteId || !zeile || zeile.id == null) return;
+    const { sp, st, idx } = entscheidung.ziel;
+    const key = sp + ':' + st;
+    try {
+      if (!erkBlockIds[key]) {
+        const pid = owners[sp] && owners[sp].id;
+        if (!pid) return;
+        erkBlockIds[key] = await erkMod.satzBlockId({
+          spielId: game.remoteId, spielerId: pid, satz: st,
+        });
+      }
+      if (!erkBlockIds[key]) throw new Error('satz_block noch nicht da');
+      await erkMod.zuordnen(zeile.id, {
+        spielId: game.remoteId, satzBlockId: erkBlockIds[key], wurfIndex: idx,
+      });
+    } catch (err) {
+      if (erkUngebunden.length < ERK_UNGEBUNDEN_MAX) erkUngebunden.push(eintrag);
+    }
+  }
+
+  // Ein Schwung Zeilen: sieben, einordnen, eintragen, zurückschreiben.
+  async function erkVerarbeite(zeilenRoh) {
+    if (!erkMod || !erkMoeglich()) return;
+    const offen = erkUngebunden;
+    erkUngebunden = [];
+    for (const eintrag of offen) await erkBinde(eintrag);
+
+    const aktiv = new Set(erkBahnen());
+    if (!aktiv.size) return;
+
+    // Jede Zeile auf ihre Bahn übersetzen und zwei Siebe anwenden: läuft die Erkennung für
+    // diese Bahn, und liegt die Aufzeichnung nach dem Stichtag dieser Bahn? Was durchfällt,
+    // wird NICHT vermerkt — für ein anderes Spiel auf derselben Anlage kann dieselbe Zeile
+    // gültig sein.
+    const zeilen = [];
+    (zeilenRoh || []).forEach((z) => {
+      const erk = erkListe.find((e) => e.id === z.erkenner_id) || null;
+      const bahn = bahnFuerLane(erk, z.lane);
+      if (!aktiv.has(bahn)) return;
+      const ab = state.erkAb[String(bahn)];
+      if (ab && Date.parse(z.recorded_at) < Date.parse(ab) - ERK_UHR_KULANZ_MS) return;
+      zeilen.push({ ...z, bahn });
+    });
+    if (!zeilen.length && !erkPuffer.length) return;
+
+    const r = verarbeite(zeilen, {
+      config: c,
+      bloecke: state.bloecke,
+      ranges,
+      darfSchreiben: canEdit,
+      modus: MODUS.AUTOMATIK,
+      puffer: erkPuffer,
+      gesehenBis: erkGesehenBis,
+      schonImSatz: erkIdsImSatz(),
+      uebernehmen: erkUebernehmen,
+    });
+    erkPuffer = r.puffer;
+    erkGesehenBis = r.gesehenBis;
+
+    // Was eingetragen wurde, aber einen Vorbehalt trägt: Hinweis an der Bahn.
+    r.gesetzt.forEach((g) => {
+      if (!g.hinweis) return;
+      // Ausnahme: der Satzanfang. Eingespielt wird VOR dem Spiel — in der Aufzeichnung
+      // vom 29.08. standen 20 Probewürfe vor dem ersten Satz und keiner nach einem
+      // Bahnwechsel. Ab Satz 2 wäre der Hinweis also bei JEDEM Satz derselbe und würde
+      // die Befunde zudecken, auf die es ankommt.
+      const ziel = g.entscheidung.ziel;
+      if (g.entscheidung.art === 'satzanfang' && ziel && ziel.st > 0) return;
+      erkNotiere(g.entscheidung.bahn, g.hinweis);
+    });
+    // Endgültig abgelehnt: Hinweis UND Vermerk in der Datenbank. Der Vermerk ist hier
+    // zulässig, weil nur Würfe EIGENER Spieler überhaupt bis zur Erfassung kommen
+    // (`darfSchreiben: canEdit`) — eine fremde Bahn wird schon in der Zuordnung verworfen.
+    r.abgelehnt.forEach((a) => {
+      erkNotiere(a.zeile.bahn, `nicht eingetragen — ${a.grund}`);
+      if (a.zeile.id != null) erkMod.verwerfen(a.zeile.id, a.grund).catch(() => {});
+    });
+    // Zu lange gewartet: nur hier aufgegeben, die Zeile in der Datenbank bleibt unberührt.
+    r.verfallen.forEach((v) => erkNotiere(v.zeile.bahn, `aufgegeben — ${v.grund}`));
+    r.vermerke.forEach((v) => {
+      if (v.zeile.id != null) erkMod.verwerfen(v.zeile.id, v.grund).catch(() => {});
+    });
+    // Im Automatik-Betrieb entsteht ein Vorschlag nur ohne Platz. Es gibt keine Liste, in
+    // der er landen könnte — also wenigstens sichtbar machen, statt ihn zu verschlucken.
+    r.vorschlaege.forEach((v) => erkNotiere(v.entscheidung.bahn,
+      v.entscheidung.grund || 'nicht zuordenbar'));
+
+    for (const g of r.gesetzt) await erkBinde(g);
+    // addWurfAn hat je Wurf schon gespeichert und gezeichnet; die Hinweise brauchen es noch.
+    if (r.abgelehnt.length || r.verfallen.length || r.vorschlaege.length
+        || r.gesetzt.some((g) => g.hinweis)) {
+      persistLocalOnly();
+      render();
+    }
+  }
+
+  async function erkHolen() {
+    if (!erkMod) return;
+    const ids = erkListe.map((e) => e.id);
+    const zeilen = await erkMod.offeneWuerfe({ erkennerIds: ids, seitId: erkGesehenBis });
+    await erkVerarbeite(zeilen);
+  }
+
+  // Stichtag für jede Bahn setzen, die noch keinen hat (siehe Punkt 3 oben).
+  function erkStichtag(bahnen) {
+    let neu = false;
+    bahnen.forEach((b) => {
+      const k = String(b);
+      if (!state.erkAb[k]) { state.erkAb[k] = new Date().toISOString(); neu = true; }
+    });
+    if (neu) persistLocalOnly();
+  }
+
+  async function initErkennung() {
+    if (!erkMoeglich()) return;
+    try {
+      erkMod = await import('../backend/erkennung.js');
+      // ZWEI QUELLEN, und das ist der Unterschied zwischen fest und mobil:
+      //   * die Erkenner DIESER ANLAGE — fest montiert, gehören der Anlage, wer hier
+      //     erfasst darf ihre Stammdaten lesen (`erkenner_select`);
+      //   * MEINE eigenen mobilen — sie hängen an keiner Anlage (ein Telefon wandert, auch
+      //     in fremde Hallen) und werden über den Besitzer gefunden. Ihre Würfe sieht
+      //     ohnehin nur ihr Verwalter, also ich.
+      // Zusammen sind sie, was an den Bahnen dieses Spiels mitschreiben KÖNNTE. Was davon
+      // mitschreibt, entscheidet die Verbindung und der Schalter.
+      const [fest, mobil] = await Promise.all([
+        erkMod.erkennerFuerAnlage(c.anlageId).catch(() => []),
+        erkMod.meineErkenner().catch(() => []),
+      ]);
+      erkListe = [...fest, ...mobil.filter((m) => !fest.some((f) => f.id === m.id))];
+      // Kein Erkenner? Dann bleibt `erkMod` trotzdem geladen: Die Bahneinstellung bietet
+      // „Telefon als Erkenner" an, und dafür braucht sie das Backend.
+      if (!erkListe.length) { render(); return; }
+      erkTagEinlösen();
+      erkStichtag(gameLanes().filter((b) => !!erkFuer(b)));
+      await erkHolen();
+      erkLadePuls();
+      erkUnsub = erkMod.abonniereWuerfe({
+        erkennerIds: erkListe.map((e) => e.id),
+        onNeu: (z) => {
+          erkVerarbeite([z]).catch(() => {});
+          // Während eines offenen Ortsnachweises ist diese Zeile vielleicht GENAU die, auf
+          // die gewartet wird. Sie läuft nicht durch `erkVerarbeite` — dort ist die Bahn
+          // noch nicht aktiv, weil die Verbindung ja erst entstehen soll.
+          if (erkFrei) erkFreiPruefe([z]);
+        },
+      });
+      render();
+    } catch (e) {
+      // Ohne Verbindung (oder ohne Recht auf die Tabelle) gibt es keine Erkennung — die
+      // App läuft vollständig weiter, es wird eben getippt. Kein Toast: Wer gerade erfasst,
+      // kann damit nichts anfangen.
+      //
+      // In die Konsole gehört es trotzdem, und das ist eine Lehre aus diesem Umbau: Fehlt
+      // eine Spalte, weil `schema.sql` auf dieser Datenbank noch nicht eingespielt ist,
+      // sieht es in der Oberfläche genauso aus wie „kein Erkenner eingetragen". Ohne diese
+      // Zeile sucht man den Unterschied zwischen beidem vergebens.
+      console.warn('[erkennung] nicht verfügbar', fehlerText(e));
+      erkMod = null;
+    }
+  }
+
+  // Lebenszeichen nachladen: „zuletzt vor 2 Min" statt „kein Erkenner eingetragen".
+  //
+  // Nebenläufig und ohne Folgen bei Fehlschlag: Der Puls ist eine Auskunft, keine
+  // Voraussetzung. Er beantwortet die Frage, die am Spieltag zuerst kommt — läuft das Ding
+  // überhaupt? — und bis zum Trigger in schema.sql konnte sie niemand beantworten.
+  function erkLadePuls() {
+    if (!erkMod || !erkListe.length) return;
+    erkMod.erkennerPuls(erkListe.map((e) => e.id))
+      .then((p) => { erkPuls = p || {}; render(); })
+      .catch(() => {});
+  }
+
+  // Hat jemand gerade den Aufkleber an der Bahn angetippt? Dann liegt der Nachweis im
+  // localStorage (views/erkenner-tag.js) und wird hier eingelöst — einmal, und nur wenn er
+  // zu einem Erkenner gehört, der an einer Bahn DIESES Spiels hängt. Ein Aufkleber von
+  // Bahn 7, während hier auf 2+3 gespielt wird, verbindet nichts.
+  function erkTagEinlösen() {
+    const t = holeTagNachweis();
+    if (!t) return;
+    const e = erkListe.find((x) => x.id === t.erkennerId);
+    if (!e) return;
+    const bahn = gameLanes().find((b) => erkFuer(b) && erkFuer(b).id === e.id);
+    if (bahn == null) return;
+    erkVerbinde(e.id, bahn, 'tag');
+  }
+
+  // ── Der Ortsnachweis: verbinden, bevor gestartet wird ──────────────────────
+  //
+  // Ablauf: Die App würfelt ein Kegelbild, der Mensch an der Bahn stellt es am Bedienpult
+  // (oder wirft einmal), die Kamera meldet die Zeile, die App vergleicht. Die Regeln dazu
+  // sind reine Logik und stehen in logic/erkenner-freigabe.js — hier nur der Betrieb.
+  //
+  // WARUM EIN EIGENER TAKT UND NICHT DER NORMALE WEG: `erkVerarbeite` holt und verarbeitet
+  // nur Zeilen von Bahnen, auf denen die Erkennung LÄUFT. Hier soll sie gerade nicht laufen
+  // — die Verbindung entsteht ja erst. Also wird während des Nachweises getrennt
+  // nachgesehen, mit eigenem Zeitfenster und ohne `erkGesehenBis` anzurühren: Keine dieser
+  // Zeilen gilt als abgearbeitet, sie sollen später (nach dem Stichtag) ganz normal
+  // liegenbleiben.
+  //
+  // WARUM DIE NACHWEIS-ZEILEN NICHT IM SATZ LANDEN: weil `erkVerbinde` den Stichtag der
+  // betroffenen Bahnen auf JETZT setzt — alles, was während des Nachweises aufgezeichnet
+  // wurde, liegt davor. Das ist kein Zufall, sondern der Grund, warum der Stichtag am
+  // Verbinden hängt und nicht am Öffnen des Spiels.
+  //
+  // Und es hing vorher am SCHALTER, was nicht trug: `erkModus` liefert Automatik schon,
+  // wenn die Verbindung steht und nichts anderes gespeichert ist — eingeschaltet wird also
+  // durch das Verbinden selbst, `erkSetzeModus` kommt nie vorbei. Am 04.12.2026 beim
+  // Probelauf gemessen: Vor dem Neuladen stand die Nachweis-Zeile nicht im Satz (nur weil
+  // `erkGesehenBis` nach dem ersten echten Wurf über ihr lag), nach dem Neuladen war sie
+  // der fünfte Wurf — mit dem Holz des Nachweis-Wurfs.
+  function erkVerbindeStart(bahn) {
+    const e = erkFuer(bahn);
+    if (!e || !erkMod) return;
+    erkFrei = {
+      erkennerId: e.id,
+      name: e.name,
+      bahn,
+      aufgabe: erzeugeAufgabe({ bahn }),
+      befund: null,
+      zeilen: 0,
+    };
+    if (erkFreiTimer) clearInterval(erkFreiTimer);
+    erkFreiTimer = setInterval(erkFreiTick, ERK_FREI_TAKT_MS);
+    render();
+  }
+
+  function erkFreiAbbruch() {
+    if (erkFreiTimer) { clearInterval(erkFreiTimer); erkFreiTimer = null; }
+    erkFrei = null;
+    render();
+  }
+
+  async function erkFreiTick() {
+    if (!erkFrei || !erkMod) { erkFreiAbbruch(); return; }
+    if (istAbgelaufen(erkFrei.aufgabe)) {
+      if (erkFreiTimer) { clearInterval(erkFreiTimer); erkFreiTimer = null; }
+      render();
+      return;
+    }
+    try {
+      const zeilen = await erkMod.offeneWuerfe({
+        erkennerIds: [erkFrei.erkennerId],
+        seitZeit: erkFrei.aufgabe.gestellt,
+        limit: 50,
+      });
+      erkFreiPruefe(zeilen);
+    } catch (err) {
+      // Ein Aussetzer der Leitung beendet den Nachweis nicht — der nächste Takt sieht
+      // erneut nach. Das Zeitfenster läuft davon unabhängig ab.
+    }
+    render();
+  }
+
+  // Zeilen gegen die offene Aufgabe prüfen. Kommt von zwei Seiten: aus dem Takt (Nachsehen)
+  // und aus Realtime (eine Zeile, die gerade eintrifft).
+  function erkFreiPruefe(zeilen) {
+    if (!erkFrei) return;
+    const mitBahn = (zeilen || []).map((z) => {
+      const erk = erkListe.find((x) => x.id === z.erkenner_id) || null;
+      return { ...z, bahn: bahnFuerLane(erk, z.lane) };
+    });
+    erkFrei.zeilen = mitBahn.length;
+    const b = besterBefund(erkFrei.aufgabe, mitBahn);
+    if (!b) return;
+    erkFrei.befund = b;
+    if (b.ergebnis === 'treffer' || b.ergebnis === 'anzahl') {
+      erkVerbinde(erkFrei.erkennerId, erkFrei.bahn,
+        b.ergebnis === 'treffer' ? 'bild' : 'anzahl', b.zeile);
+    }
+    render();
+  }
+
+  // Die Verbindung setzen. `weg` sagt, WIE sie entstanden ist — das ist später die einzige
+  // Auskunft darüber, wie belastbar sie ist:
+  //   'bild'   — das vorgegebene Kegelbild kam zurück. Bahnzuordnung mitbewiesen.
+  //   'anzahl' — nur die Holzzahl passte (der Erkenner meldete keine Kegelnummern).
+  //   'egal'   — jemand hat „trotzdem verbinden" gewählt: Lebenszeichen, kein Bildbeweis.
+  //   'tag'    — über den Aufkleber an der Bahn.
+  function erkVerbinde(erkennerId, bahn, weg, nachweisZeile) {
+    if (erkFreiTimer) { clearInterval(erkFreiTimer); erkFreiTimer = null; }
+    // Der Nachweis-Wurf ist kein Wurf dieses Spiels -- und er gilt für JEDES Gerät
+    // nicht, also gehört der Vermerk in die Datenbank und nicht in den Stichtag. Genau
+    // das ist der Riegel, der hält: Am 04.12.2026 stand die Nachweis-Zeile nach einem
+    // Neuladen als fünfter Wurf im Satz, weil der Stichtag zwei verschiedene Uhren
+    // verglich (siehe ERK_UHR_KULANZ_MS) -- eine id vergleicht keine Uhren.
+    if (erkMod && nachweisZeile && nachweisZeile.id != null) {
+      erkMod.verwerfen(nachweisZeile.id, 'Ortsnachweis, kein Wurf des Spiels')
+        .catch(() => {});
+    }
+    const jetzt = new Date().toISOString();
+    state.erkVerbindung[erkennerId] = { zeit: jetzt, weg, bahn };
+    // Stichtag NEU setzen, für jede Bahn dieses Erkenners: Was vor dem Verbinden
+    // aufgezeichnet wurde, gehört nicht ins Spiel — die Nachweis-Würfe zuerst, und
+    // dasselbe gilt für Einspielwürfe. Je Erkenner und nicht nur für die geprüfte Bahn,
+    // weil die Verbindung je Erkenner gilt (siehe `erkVerbindung`).
+    gameLanes().forEach((b) => {
+      if (erkFuer(b) && erkFuer(b).id === erkennerId) state.erkAb[String(b)] = jetzt;
+    });
+    erkFrei = null;
+    persistLocalOnly();
+    const wie = weg === 'bild' ? ' — Bahnzuordnung bestätigt'
+      : (weg === 'tag' ? ' — über den Aufkleber' : '');
+    toast(`Erkenner verbunden (Bahn ${bahn})${wie}`);
+    render();
+  }
+
+  // Die Verbindung lösen. Der Weg zurück, wenn der Verdacht aufkommt, dass die Kamera auf
+  // die falsche Tafel zeigt: trennen, neu nachweisen — diesmal an einer anderen Bahn.
+  function erkTrennen(bahn) {
+    const e = erkFuer(bahn);
+    if (!e) return;
+    delete state.erkVerbindung[e.id];
+    gameLanes().forEach((b) => {
+      if (erkFuer(b) && erkFuer(b).id === e.id) state.erkModus[String(b)] = MODUS.AUS;
+    });
+    erkPuffer = erkPuffer.filter((z) => !gameLanes().includes(z.bahn)
+      || !erkFuer(z.bahn) || erkFuer(z.bahn).id !== e.id);
+    persistLocalOnly();
+    render();
+    toast(`${e.name}: Verbindung gelöst`);
+  }
+
+  // Ein Telefon als mobilen Erkenner anlegen — für die Bahn, an der man gerade steht.
+  //
+  // Es hängt bewusst an KEINER Anlage: Ein Telefon wandert, und `erkenner_insert` erlaubt
+  // eine fremde Anlage ohnehin nicht. Gefunden wird es über den Besitzer (`meineErkenner`),
+  // und seine Würfe sieht nur sein Verwalter — also der, der es angelegt hat.
+  async function erkTelefonKoppeln(bahn) {
+    if (!erkMoeglich()) { toast('Dafür muss das Spiel geteilt sein'); return; }
+    try {
+      if (!erkMod) erkMod = await import('../backend/erkennung.js');
+      toast('Lege Erkenner an …');
+      const neu = await erkMod.erkennerAnlegen({
+        name: `Telefon Bahn ${bahn}`,
+        art: 'mobil',
+        bahnen: [bahn],
+      });
+      erkKopplung = { code: neu && neu.code, name: (neu && neu.name) || 'Telefon', bahn };
+      erkListe = [...erkListe, {
+        id: neu.id,
+        name: neu.name,
+        aktiv: true,
+        art: 'mobil',
+        anlage_id: null,
+        bahn_nummer: null,
+        bahnen: Array.isArray(neu.bahnen) ? neu.bahnen : [bahn],
+        bahn_zuordnung: {},
+        gesehen_am: null,
+      }];
+      render();
+    } catch (e) {
+      toast('Anlegen fehlgeschlagen: ' + fehlerText(e));
+    }
+  }
+
+  // Schalter in der Bahneinstellung. Beim Einschalten wird der Stichtag NEU gesetzt: Genau
+  // dafür ist der Griff da — man schaltet beim Anspiel ein, und was vorher auf der Bahn
+  // passiert ist (Einspielwürfe), bleibt draußen.
+  function erkSetzeModus(bahn, modus) {
+    const k = String(bahn);
+    if (modus === MODUS.AUS) {
+      state.erkModus[k] = MODUS.AUS;
+      erkPuffer = erkPuffer.filter((z) => z.bahn !== bahn);
+      persistLocalOnly(); render();
+      toast(`Erkennung Bahn ${bahn} aus`);
+      return;
+    }
+    // Ohne Verbindung geht Automatik nicht. Der Schalter ist in diesem Zustand gar nicht
+    // sichtbar — der Riegel steht hier trotzdem, weil `erkModus` sonst die einzige Stelle
+    // wäre, die ihn kennt, und ein künftiger zweiter Aufrufer ihn stillschweigend umgehen
+    // könnte.
+    if (!erkVerbindung(bahn)) {
+      toast('Erst verbinden: Nachweis an der Bahn fehlt');
+      return;
+    }
+    state.erkModus[k] = MODUS.AUTOMATIK;
+    state.erkAb[k] = new Date().toISOString();
+    persistLocalOnly(); render();
+    toast(`Erkennung Bahn ${bahn}: Automatik — ab jetzt`);
+    if (!erkMod) initErkennung();
+    else erkHolen().catch(() => {});
+  }
+
+  // Alles, was die Kamera in DIESEN Satz geschrieben hat, wieder heraus. Für den Fall, dass
+  // die Erkennung schon vor dem Anspiel lief und die Einspielwürfe im Satz stehen.
+  // Von hinten gelöscht, damit die Indizes der noch zu löschenden Würfe gültig bleiben.
+  // Der Stichtag wird neu gesetzt — sonst kämen dieselben Zeilen gleich wieder.
+  function erkVerwerfeSatz() {
+    if (!guardEdit()) return;
+    const blk = current();
+    if (!Array.isArray(blk.erkannt)) { toast('In diesem Satz steht kein erkannter Wurf'); return; }
+    const weg = [];
+    for (let k = blk.erkannt.length - 1; k >= 0; k -= 1) {
+      if (blk.erkannt[k] == null) continue;
+      weg.push(blk.erkannt[k]);
+      blk.wuerfe.splice(k, 1);
+      blk.kegel.splice(k, 1);
+      if (Array.isArray(blk.koenig)) blk.koenig.splice(k, 1);
+      blk.erkannt.splice(k, 1);
+      if (Array.isArray(blk.luecke)) blk.luecke.splice(k, 1);
+    }
+    if (!weg.length) { toast('In diesem Satz steht kein erkannter Wurf'); return; }
+    if (blk.wuerfe.length < c.wuerfeProSatz) blk.done = false;
+    const bahn = laneOf(state.aktiverSpieler, state.aktiverSatz);
+    state.erkAb[String(bahn)] = new Date().toISOString();
+    editIdx = null;
+    persist(); render();
+    // `freigeben` und nicht `verwerfen`: Diese Zeilen sind ZUGEORDNET, und `verwerfen`
+    // laesst zugeordnete Zeilen bewusst in Ruhe. Der Verweis muss hier mit weg.
+    if (erkMod) weg.forEach((id) => erkMod.freigeben(id, 'von Hand verworfen').catch(() => {}));
+    toast(`${weg.length} erkannte ${weg.length === 1 ? 'Wurf' : 'Würfe'} verworfen`);
+  }
+
+  function erkHinweiseLoeschen(bahn) {
+    state.erkHinweise = state.erkHinweise.filter((h) => h.bahn !== bahn);
+    persistLocalOnly(); render();
+  }
+
+  // Das Tafelbild eines Wurfs holen — der Beleg, wenn jemand einen Wert anzweifelt.
+  // Einzeln, nie in einer Liste: es sind rund 5 KB je Wurf (siehe backend/erkennung.js).
+  async function erkZeigeBild(wurfId) {
+    erkBild = { wurfId, daten: null, fehler: '' };
+    render();
+    try {
+      if (!erkMod) erkMod = await import('../backend/erkennung.js');
+      const daten = await erkMod.tafelbild(wurfId);
+      if (!erkBild || erkBild.wurfId !== wurfId) return;      // zwischenzeitlich geschlossen
+      erkBild = { wurfId, daten, fehler: daten ? '' : 'Zu diesem Wurf gibt es keine Zeile mehr.' };
+    } catch (e) {
+      if (erkBild && erkBild.wurfId === wurfId) {
+        erkBild = { wurfId, daten: null, fehler: 'Das Bild konnte nicht geladen werden.' };
+      }
+    }
+    render();
+  }
+
+  // Uhrzeit eines Zeitstempels, kurz. Hinweise und Stichtage sind Dinge, die man mit dem
+  // Spielverlauf vergleicht („war das vor dem Anspiel?") — Datum hilft dabei nicht.
+  function erkUhr(iso) {
+    const t = new Date(iso);
+    return Number.isNaN(t.getTime())
+      ? '?'
+      : `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+  }
+
+  // Der Erkennungs-Teil der Bahneinstellung. Er steht dort und nicht im allgemeinen
+  // ⚙-Menü, weil ein Erkenner an EINER Bahn hängt: auf Bahn 2 kann die Kamera mitschreiben,
+  // während Bahn 3 von Hand erfasst wird.
+  function erkLanePanel(bahn) {
+    if (zuschauer) return '';
+    if (!c.anlageId) {
+      return `<p class="erf-lane-sub">👁 <strong>Erkennung:</strong> Dieses Spiel hat keine Anlage
+        — und ein Erkenner gehört immer zu einer.</p>`;
+    }
+    if (!linked) {
+      return `<p class="erf-lane-sub">👁 <strong>Erkennung</strong> braucht ein geteiltes Spiel:
+        Jeder erkannte Wurf wird mit seinem Wurf im Satz verknüpft, und diesen Verweis gibt es
+        nur in der Datenbank. Ohne ihn stünde nach einem Neuladen jeder Wurf doppelt im Satz.</p>`;
+    }
+    const e = erkFuer(bahn);
+    if (!e) return erkPanelOhne(bahn);
+    if (erkFrei && erkFrei.bahn === bahn) return erkPanelNachweis(bahn, e);
+    if (!erkVerbindung(bahn)) return erkPanelGetrennt(bahn, e);
+    return erkPanelVerbunden(bahn, e);
+  }
+
+  // Der Kopf jedes der vier Zustände — Zeichen, Name, Lebenszeichen. Das Lebenszeichen ist
+  // die Angabe, die am Spieltag zuerst gebraucht wird: „läuft das Ding überhaupt?"
+  function erkKopf(e) {
+    const p = erkPuls[e.id] || {};
+    const gesehen = e.gesehen_am || p.gesehenAm || null;
+    const puls = gesehen
+      ? `<span class="erf-erk-puls is-on">🟢 zuletzt ${relZeit(gesehen)}</span>`
+      : '<span class="erf-erk-puls">⚪ noch kein Wurf</span>';
+    return `
+      <div class="erf-erk-head">
+        <span class="erf-erk-title">${e.art === 'mobil' ? '📱' : '👁'} Erkennung</span>
+        <span class="erf-erk-name">${esc(e.name || 'Kamera')}</span>
+        ${puls}
+      </div>`;
+  }
+
+  // 1. Kein Gerät für diese Bahn. Bisher stand hier ein Satz und sonst nichts — und
+  //    niemand wusste, ob das heilbar ist. Jetzt stehen die zwei Wege daneben, die es gibt.
+  function erkPanelOhne(bahn) {
+    const frisch = erkKopplung && erkKopplung.bahn === bahn ? erkKopplungPanel() : '';
+    return `
+      <div class="erf-erk">
+        <div class="erf-erk-head"><span class="erf-erk-title">👁 Erkennung</span></div>
+        <p class="erf-lane-sub">Für Bahn ${bahn} ist kein Erkenner eingetragen. Ein festes
+          Gerät trägt der Besitzer der Anlage unter „Anlagen → Erkenner" ein — oder du
+          stellst ein Telefon vor die Tafel.</p>
+        ${frisch || `<button type="button" class="erf-btn" data-act="erk-telefon"
+          data-erkbahn="${bahn}">📱 Telefon als Erkenner für Bahn ${bahn}</button>`}
+      </div>`;
+  }
+
+  // Der Kopplungscode eines gerade angelegten Telefons. Er gilt 15 Minuten; wer ihn jetzt
+  // nicht eintippt, braucht einen neuen — deshalb steht er groß da und nicht als Toast.
+  function erkKopplungPanel() {
+    const code = String(erkKopplung.code || '').replace(/(.{4})(?=.)/g, '$1-');
+    return erkKopplung.code
+      ? `<div class="erf-erk-code">
+           <p class="erf-erk-code-wert">${esc(code)}</p>
+           <p class="erf-lane-sub">In der Kegel_CV-App auf dem Telefon unter „Koppeln"
+             eingeben — 15 Minuten gültig, einmal einlösbar. Danach das Telefon auf ein
+             Stativ, Tafel im Bild, und hier verbinden.</p>
+         </div>`
+      : `<p class="erf-lane-sub">Der Erkenner ist angelegt, aber es kam kein Code zurück.
+           Unter „Anlagen → Erkenner" lässt sich einer nachholen.</p>`;
+  }
+
+  // 2. Gerät da, aber nicht verbunden. Der Knopf, um den es dem Nutzer geht.
+  function erkPanelGetrennt(bahn, e) {
+    const p = erkPuls[e.id] || {};
+    const andere = gameLanes().filter((b) => b !== bahn
+      && erkFuer(b) && erkFuer(b).id === e.id);
+    // Hört das Gerät von Bahnen, die dieses Spiel nicht bespielt, ist das noch kein Fehler
+    // (auf der Anlage läuft vielleicht ein zweites Spiel) — aber es ist der Hinweis, den man
+    // vor dem Nachweis lesen will.
+    const gehoert = p.bahnen && p.bahnen.length
+      ? `<p class="erf-lane-sub">Zuletzt gehört von Bahn ${p.bahnen.join(', ')}.</p>`
+      : '';
+    // Der Kopplungscode eines gerade angelegten Telefons gehört AUCH hierher: Sobald es
+    // angelegt ist, findet `erkFuer` es, und dieser Zustand hier ist der nächste. Stünde der
+    // Code nur im Zustand „kein Erkenner", wäre er nie zu sehen — angelegt und Code weg.
+    const frisch = erkKopplung && erkKopplung.bahn === bahn ? erkKopplungPanel() : '';
+    return `
+      <div class="erf-erk">
+        ${erkKopf(e)}
+        ${frisch}
+        <p class="erf-lane-sub">Nicht verbunden. Zum Starten einmal nachweisen, dass du an
+          der Bahn stehst — das prüft zugleich, ob die Kamera auf die richtige Tafel zeigt.
+          ${andere.length ? `Der Nachweis gilt dann auch für Bahn ${andere.join(', ')}.` : ''}</p>
+        ${gehoert}
+        <button type="button" class="erf-btn done" data-act="erk-verbinden"
+          data-erkbahn="${bahn}">🔗 Verbinden (Bahn ${bahn})</button>
+      </div>`;
+  }
+
+  // 3. Der offene Nachweis: die Aufgabe, die Uhr, und was bisher kam.
+  function erkPanelNachweis(bahn, e) {
+    const a = erkFrei.aufgabe;
+    const rest = restSekunden(a);
+    const ab = istAbgelaufen(a);
+    const b = erkFrei.befund;
+
+    // Die Raute zeigt die Kegel, die STEHEN sollen: die anderen sind ausgegraut („liegen").
+    // Bewusst nicht gold — gold heißt in dieser App „gefallen", und genau das wäre hier das
+    // Gegenteil der Aufgabe.
+    const raute = miniRaute([], false, komplement(a.kegel));
+
+    const stand = ab
+      ? `<p class="erf-erk-warn">Die Zeit ist um. ${erkFrei.zeilen
+          ? 'Es kamen Zeilen, aber keine passte.'
+          : 'Von diesem Gerät kam nichts — läuft Kegel_CV? Zeigt die Kamera auf diese Tafel?'}</p>`
+      : `<p class="erf-lane-sub">Noch ${rest} Sekunden. ${erkFrei.zeilen
+          ? `${erkFrei.zeilen} Zeile${erkFrei.zeilen === 1 ? '' : 'n'} eingegangen.`
+          : 'Warte auf das Gerät …'}</p>`;
+
+    // „Trotzdem verbinden" gibt es nur, wenn eine Zeile DIESER Bahn kam: Dann ist das
+    // Lebenszeichen echt, nur das Bild passte nicht (ein geworfener Ball zum Beispiel —
+    // welche Kegel fallen, bestimmt niemand). Ohne jede Zeile wäre es blindes Einschalten.
+    const trotzdem = b && b.ergebnis === 'andere'
+      ? `<p class="erf-erk-warn">Das Gerät liefert — aber ein anderes Bild
+           (gefallen: ${esc(kegelText(b.gefallen) === '—' ? `${b.anzahl} Holz` : kegelText(b.gefallen))}).
+           Das ist ein Lebenszeichen, kein Beweis für die Bahnzuordnung.</p>
+         <button type="button" class="erf-btn" data-act="erk-trotzdem"
+           data-erkbahn="${bahn}">Trotzdem verbinden</button>`
+      : '';
+
+    return `
+      <div class="erf-erk">
+        ${erkKopf(e)}
+        <p class="erf-lane-sub"><strong>Stelle auf Bahn ${bahn} dieses Kegelbild</strong> —
+          die hellen Kegel sollen stehen bleiben (${esc(kegelText(a.kegel))}). Oder wirf
+          einmal: Auch dann meldet sich das Gerät, nur ohne Beweis für die Bahn.</p>
+        <div class="erf-erk-aufgabe">${raute}</div>
+        ${stand}
+        ${trotzdem}
+        <div class="erf-erk-switch">
+          ${ab ? `<button type="button" class="erf-btn" data-act="erk-verbinden"
+            data-erkbahn="${bahn}">Neue Aufgabe</button>` : ''}
+          <button type="button" class="erf-btn" data-act="erk-frei-ab">Abbrechen</button>
+        </div>
+      </div>`;
+  }
+
+  // 4. Verbunden: der Schalter von vorher, unverändert — plus die Auskunft, woran die
+  //    Verbindung hängt. „Geprüft an Bahn 3" ist dabei die ehrliche Angabe: Ein Nachweis
+  //    gilt für das GERÄT, getestet ist die Bahnzuordnung nur an der einen Bahn.
+  function erkPanelVerbunden(bahn, e) {
+    const v = erkVerbindung(bahn);
+    const modus = erkModus(bahn);
+    const hinweise = erkHinweiseFuer(bahn);
+    const blk = current();
+    const imSatz = Array.isArray(blk.erkannt) ? blk.erkannt.filter((x) => x != null).length : 0;
+    const ab = state.erkAb[String(bahn)];
+    // Vier Wege, vier verschieden belastbare Verbindungen — und das soll dastehen. „Geprüft
+    // an Bahn 3" ist dabei die ehrliche Einschränkung: Der Nachweis gilt für das GERÄT, aber
+    // getestet wurde die Bahnzuordnung nur an der einen Bahn.
+    const GUETE = {
+      bild: `Bahnzuordnung bestätigt (geprüft an Bahn ${v.bahn} um ${erkUhr(v.zeit)})`,
+      anzahl: `Holzzahl passte, Kegelnummern fehlten (Bahn ${v.bahn}, ${erkUhr(v.zeit)})`,
+      tag: `über den Aufkleber an Bahn ${v.bahn} um ${erkUhr(v.zeit)}`,
+      egal: `nur Lebenszeichen, kein Bildbeweis (Bahn ${v.bahn}, ${erkUhr(v.zeit)})`,
+    };
+    const guete = GUETE[v.weg] || GUETE.egal;
+    return `
+      <div class="erf-erk">
+        ${erkKopf(e)}
+        <p class="erf-erk-verb">🔗 Verbunden — ${esc(guete)}
+          <button type="button" class="icon-btn" data-act="erk-trennen" data-erkbahn="${bahn}"
+            aria-label="Verbindung lösen" title="Verbindung lösen">✕</button></p>
+        <div class="erf-erk-switch" role="group" aria-label="Erkennung Bahn ${bahn}">
+          <button type="button" class="erf-btn${modus === MODUS.AUS ? ' is-on' : ''}"
+            data-erkmodus="aus" data-erkbahn="${bahn}">Aus</button>
+          <button type="button" class="erf-btn${modus === MODUS.AUTOMATIK ? ' is-on' : ''}"
+            data-erkmodus="automatik" data-erkbahn="${bahn}">Automatik</button>
+        </div>
+        <p class="erf-lane-sub">${modus === MODUS.AUTOMATIK
+          ? `Erkannte Würfe gehen direkt in den Satz — korrigieren wie jeden getippten Wurf.
+             Gezählt wird, was ab ${ab ? erkUhr(ab) : 'jetzt'} aufgezeichnet wurde.`
+          : `Die Kamera schreibt weiter in die Datenbank, die App rührt sie nicht an.
+             Beim Einschalten zählt, was ab DANN aufgezeichnet wird — deshalb erst beim
+             Anspiel einschalten, dann bleiben die Einspielwürfe draußen.`}</p>
+        ${imSatz ? `<button type="button" class="erf-btn danger" data-act="erk-verwerfen">
+          ↺ ${imSatz} erkannte${imSatz === 1 ? 'n Wurf' : ' Würfe'} dieses Satzes verwerfen</button>` : ''}
+        ${hinweise.length ? `
+          <div class="erf-erk-hint">
+            <div class="erf-erk-hint-head">
+              <span>⚠ ${hinweise.length} ${hinweise.length === 1 ? 'Hinweis' : 'Hinweise'}</span>
+              <button type="button" class="icon-btn" data-act="erk-hinweise-weg"
+                aria-label="Hinweise löschen">✕</button>
+            </div>
+            <ul class="erf-erk-hint-list">
+              ${hinweise.map((h) => `<li><span class="eeh-zeit">${erkUhr(h.zeit)}</span>
+                ${esc(h.text)}</li>`).join('')}
+            </ul>
+          </div>` : ''}
+      </div>`;
+  }
+
+  // Der Beleg zu einem Wurf: was die Kamera gesehen hat. Erreichbar genau dann, wenn man
+  // den Wurf ohnehin ansieht (ein Tipp auf den Chip) — das ist der Moment, in dem man ihn
+  // braucht, und so bleibt die Wurfzeile frei von einem zweiten Bedienelement je Wurf.
+  function erkBildPanel() {
+    const d = erkBild.daten;
+    const bild = (b64, label) => (b64
+      ? `<figure class="erf-erkbild-fig">
+          <img src="data:image/jpeg;base64,${b64}" alt="Tafel ${label}">
+          <figcaption>${label}</figcaption>
+        </figure>`
+      : '');
+    const abgelesen = d ? [
+      ['Wurf-Nr.', d.displayed_throw_number],
+      ['Kegel', d.displayed_pin_count],
+      ['Fehler', d.displayed_foul_count],
+      ['Gesamt', d.displayed_total],
+    ].filter((p) => p[1] != null) : [];
+    return `
+      <div class="erf-settings-backdrop" data-act="erk-bild-close">
+        <div class="erf-settings-sheet" role="dialog" aria-modal="true" aria-label="Tafelbild">
+          <div class="erf-settings-head">
+            <h2 class="erf-settings-title">🖼 Tafelbild</h2>
+            <button type="button" class="icon-btn" data-act="erk-bild-close"
+              aria-label="Schließen">✕</button>
+          </div>
+          <div class="erf-settings-body">
+            ${erkBild.fehler ? `<p class="erf-lane-sub">${esc(erkBild.fehler)}</p>` : ''}
+            ${!d && !erkBild.fehler ? '<p class="erf-lane-sub">Wird geladen …</p>' : ''}
+            ${d ? `
+              <div class="erf-erkbild">
+                ${bild(d.board_before_jpeg, 'vor dem Wurf')}
+                ${bild(d.board_jpeg, 'nach dem Wurf')}
+              </div>
+              ${!d.board_jpeg && !d.board_before_jpeg
+                ? '<p class="erf-lane-sub">Zu diesem Wurf wurde kein Bild mitgeschickt.</p>' : ''}
+              ${abgelesen.length ? `
+                <p class="erf-lane-sub">Von der Tafel abgelesen — nur Beleg, nie zum Rechnen
+                  (gemessen ist allein die Zahl gefallener Kegel):</p>
+                <div class="summary">
+                  ${abgelesen.map((p) => `<div class="sum-row"><span>${p[0]}</span>
+                    <strong>${p[1]}</strong></div>`).join('')}
+                </div>` : ''}` : ''}
+          </div>
+        </div>
+      </div>`;
+  }
+
   window.addEventListener(UNMOUNT_EVENT, teardownSync);
 
   // Lokales Spiel teilen: in Supabase spiegeln, ab jetzt verknüpft + Realtime.
@@ -575,6 +1493,10 @@ export function spielLaufendView() {
       saveGame(game);
       seedPushed();
       startRealtime();
+      // Erst mit dem Teilen wird die Erkennung ueberhaupt moeglich (sie braucht die id der
+      // Satz-Zeile fuer den Verweis zurueck). Ohne diesen Aufruf blieb sie bis zum naechsten
+      // Oeffnen des Spiels stumm -- aufgefallen beim ersten Durchlauf in der Oberflaeche.
+      initErkennung();
       toast('Spiel geteilt · Code ' + res.beitrittsCode);
       render();
     } catch (e) {
@@ -637,7 +1559,7 @@ export function spielLaufendView() {
   }
   function block(sp, st) { return state.bloecke[sp][st]; }
   function current() { return block(state.aktiverSpieler, state.aktiverSatz); }
-  function laneOf(sp, st) { return c.bahnplan?.[sp]?.[st] ?? (c.ersteBahn + st); }
+  function laneOf(sp, st) { return laneOfPure(c, sp, st); }
   // Reale Bahn (aus der gewählten Anlage) zu einer Bahnnummer — { id, bahnart } oder null.
   function bahnInfo(nummer) { return c.bahnZuordnung?.[nummer] || null; }
   const ART_LABEL = { classic: 'Classic', bohle: 'Bohle', schere: 'Schere' };
@@ -778,8 +1700,8 @@ export function spielLaufendView() {
   // Der aktuell "laufende" Satz des aktiven Spielers = erster noch nicht fertiger Satz.
   // Würfe gehören immer nur in diesen einen Satz; erfasst man in einem NEUEREN Satz, ist
   // ein früherer noch offen — dann fragt der Satz-Wechsel-Dialog nach.
-  function frontSatz() {
-    const arr = state.bloecke[state.aktiverSpieler];
+  function frontSatz(sp = state.aktiverSpieler) {
+    const arr = state.bloecke[sp];
     const i = arr.findIndex((b) => !b.done);
     return i < 0 ? arr.length - 1 : i;
   }
@@ -881,43 +1803,98 @@ export function spielLaufendView() {
   function koenigKegelFor(ctx) {
     return ctx.exact && ctx.universe.includes(5) ? ctx.universe.filter((p) => p !== 5) : null;
   }
-  function addWurf(pins, koenigFlag = false) {
-    if (!guardEdit()) return false;
-    const blk = current();
+  // Einen Wurf an ein EXPLIZITES Ziel anfügen: Spieler `sp`, Satz `st`, hinten dran.
+  //
+  // WOZU getrennt von addWurf: Die Handerfassung kennt ihr Ziel aus dem UI-Zustand
+  // (state.aktiverSpieler/aktiverSatz) — ein Bedienelement trifft immer den angezeigten
+  // Spieler. Die Wurferkennung kennt es von dort NICHT: sie leitet es aus der Bahn ab
+  // (logic/erkennung-zuordnung.js) und muss es mitgeben können, auch für einen Spieler, der
+  // gerade nicht angezeigt wird.
+  //
+  // Entscheidend ist, dass beide durch DIESELBE Tür gehen. Jede Sperre gilt unverändert auch
+  // für einen erkannten Wurf:
+  //   fremdes Gerät oder freie Bahn  -> nein (guardEdit)
+  //   Satz fertig oder voll          -> nein
+  //   ein früherer Satz noch offen   -> nein
+  //   Bahnwechsel steht noch aus     -> nein
+  //   mehr Holz als Kegel stehen     -> nein
+  // Eine Erkennung, die an den Sperren vorbei schreiben könnte, wäre kein Komfort, sondern
+  // eine zweite Erfassung mit eigenen Regeln.
+  //
+  // `kegel` ist optional: Liegt eine konkrete Kegelliste vor — die Erkennung liefert sie, die
+  // Handerfassung nur in Sonderfällen —, wird sie übernommen; sonst entscheidet
+  // defaultKegelFor wie bisher. `null` ist dabei eine gültige Angabe („Menge unbekannt"),
+  // deshalb wird auf `undefined` geprüft und nicht auf Falsyness.
+  // `melde` ist die Stelle, an der eine Ablehnung herauskommt — normalerweise ein Toast.
+  // Die Wurferkennung gibt stattdessen eine Senke mit: Ein Wurf, den die Erfassung ablehnt,
+  // wird dort zum Hinweis an der Bahn, und ein Toast, der sich bei jedem Durchgang
+  // wiederholt, wäre nur Geblinke.
+  // `erkanntVon` ist die id der Zeile in `erkannter_wurf`: die Herkunft des Wurfs. Sie steht
+  // im Block (`blk.erkannt`), weil sie zwei Dinge trägt, die sonst verloren gingen — das
+  // 👁 an der Wurfzeile samt Tafelbild, und den Riegel gegen Doppel-Einträge nach einem
+  // Neuladen (siehe `schonImSatz` in logic/erkennung-strom.js).
+  // `anIndex` ist der PLATZ im Satz (0-basiert) oder null fuer "ans Ende". Gesetzt wird er
+  // nur aus der Erkennung, wenn die Tafel eine Wurfnummer lieferte. Drei Faelle:
+  //   Platz ist frei und der naechste -> wie bisher anhaengen
+  //   Platz ist belegt                -> der dortige Wurf wird ERSETZT
+  //   Platz liegt weiter hinten       -> die Plaetze dazwischen werden als offene
+  //                                      Fehlwuerfe (0 Holz, `luecke`) vorbelegt
+  // Dass eine Luecke 0 Holz ist, ist Absicht: Die Satzsumme bleibt dadurch richtig, und beim
+  // Abraeumen heisst 0 "nichts fiel" -- die harmloseste Annahme. Falsch waere, sie als
+  // etwas anderes zu raten.
+  function addWurfAn({ sp, st, pins, kegel = undefined, koenigFlag = false,
+                       melde = toast, erkanntVon = null, anIndex = null }) {
+    if (!guardEdit(sp)) return false;
+    const satzArr = state.bloecke[sp];
+    const blk = satzArr && satzArr[st];
+    if (!blk) return false;
     if (!Array.isArray(blk.koenig)) blk.koenig = blk.wuerfe.map(() => false);
-    if (editIdx !== null) {
-      if (editIdx < blk.wuerfe.length) {
-        const ctx = throwContext(blk, editIdx);
-        const cap = koenigFlag ? ctx.maxPins - 1 : ctx.maxPins;
-        if (ctx.abraeum && pins > cap) { toast(`Es stehen nur ${cap} ${koenigFlag ? 'Kranz-' : ''}Kegel`); return false; }
-        const kk = koenigFlag ? koenigKegelFor(ctx) : null;
-        blk.wuerfe[editIdx] = pins;
-        blk.kegel[editIdx] = koenigFlag ? kk : defaultKegelFor(blk, editIdx, pins);
-        blk.koenig[editIdx] = koenigFlag && kk == null;   // Flag nur, wenn Kegel offen bleiben
-      }
-      const idx = editIdx;
-      editIdx = null; flashTs = Date.now(); persist(); render();
-      toast(koenigFlag ? `Wurf #${idx + 1} korrigiert · König steht` : `Wurf #${idx + 1} korrigiert`); return true;
-    }
-    if (blk.done) { toast('Satz ist fertig'); return false; }
-    if (blk.wuerfe.length >= c.wuerfeProSatz) { toast('Satz voll — alle Würfe erfasst'); return false; }
+    if (!Array.isArray(blk.erkannt)) blk.erkannt = blk.wuerfe.map(() => null);
+    if (!Array.isArray(blk.luecke)) blk.luecke = blk.wuerfe.map(() => false);
+    if (blk.done) { melde('Satz ist fertig'); return false; }
+    const platz = anIndex == null ? blk.wuerfe.length : anIndex;
+    if (platz < 0 || platz >= c.wuerfeProSatz) { melde('Satz voll — alle Würfe erfasst'); return false; }
     // In einen späteren Satz eintragen ist gesperrt, solange ein früherer noch offen ist.
-    const front = frontSatz();
-    if (state.aktiverSatz > front) { toast(`Erst Satz ${front + 1} abschließen`); return false; }
+    const front = frontSatz(sp);
+    if (st > front) { melde(`Erst Satz ${front + 1} abschließen`); return false; }
     // Ein Spieler kann maximal auf EINEN Bahnwechsel warten: steht der Wechsel nach einem
     // fertigen Satz noch aus (physisch noch auf der alten Bahn), darf der nächste Satz noch
     // nicht bespielt werden. Sonst würde man einen zweiten Bahnwechsel „vorziehen".
-    if (state.aktiverSatz > computeBahnState()[state.aktiverSpieler].pos) {
-      toast('Erst Bahnwechsel abwarten'); return false;
+    if (st > computeBahnState()[sp].pos) {
+      melde('Erst Bahnwechsel abwarten'); return false;
     }
-    const idx = blk.wuerfe.length;
+    // Die Plaetze VOR dem Ziel offen halten, falls die Tafel weiter ist als wir. Erst
+    // danach darf geprueft werden, wie viele Kegel stehen: Die offenen Plaetze gehoeren zum
+    // Lauf und veraendern beim Abraeumen den Vorzustand (mit 0 Holz: gar nicht).
+    while (blk.wuerfe.length < platz) {
+      const l = blk.wuerfe.length;
+      blk.wuerfe.push(0);
+      blk.kegel.push(defaultKegelFor(blk, l, 0));
+      blk.koenig.push(false);
+      blk.erkannt.push(null);
+      blk.luecke.push(true);
+    }
+    const idx = platz;
     const ctx = throwContext(blk, idx);
     const cap = koenigFlag ? ctx.maxPins - 1 : ctx.maxPins;
-    if (ctx.abraeum && pins > cap) { toast(`Es stehen nur ${cap} ${koenigFlag ? 'Kranz-' : ''}Kegel`); return false; }
+    if (ctx.abraeum && pins > cap) { melde(`Es ${cap === 1 ? 'steht' : 'stehen'} nur ${cap} ${koenigFlag ? 'Kranz-' : ''}Kegel`); return false; }
     const kk = koenigFlag ? koenigKegelFor(ctx) : null;
-    blk.wuerfe.push(pins);
-    blk.kegel.push(koenigFlag ? kk : defaultKegelFor(blk, idx, pins));
-    blk.koenig.push(koenigFlag && kk == null);   // Flag nur, wenn Kegel offen bleiben
+    const wert = koenigFlag ? kk : (kegel !== undefined ? kegel : defaultKegelFor(blk, idx, pins));
+    if (idx < blk.wuerfe.length) {
+      // Der Platz war belegt: ersetzen statt anhaengen. Genau das soll die Tafelnummer
+      // koennen -- sie ist die Nummer, unter der dieser Wurf gefallen ist.
+      blk.wuerfe[idx] = pins;
+      blk.kegel[idx] = wert;
+      blk.koenig[idx] = koenigFlag && kk == null;
+      blk.erkannt[idx] = erkanntVon;
+      blk.luecke[idx] = false;
+    } else {
+      blk.wuerfe.push(pins);
+      blk.kegel.push(wert);
+      blk.koenig.push(koenigFlag && kk == null);   // Flag nur, wenn Kegel offen bleiben
+      blk.erkannt.push(erkanntVon);
+      blk.luecke.push(false);
+    }
     // Sind mit diesem Wurf alle Teilsätze voll (alle Soll-Würfe des Satzes erfasst), wird der
     // Satz automatisch beendet — kein manuelles Abschließen mehr nötig. Da die Würfe die
     // Teilsätze der Reihe nach füllen, ist das genau erreicht, wenn wuerfeProSatz voll ist.
@@ -927,6 +1904,32 @@ export function spielLaufendView() {
     if (autoDone) toast('Satz automatisch beendet');
     else if (koenigFlag) toast('König bleibt stehen');
     return true;
+  }
+
+  // Ein Wurf aus der Bedienung: Ziel ist immer der angezeigte Spieler und sein gewählter
+  // Satz. Die Korrektur eines BESTEHENDEN Wurfs (editIdx) bleibt hier — sie gehört zum
+  // UI-Zustand und hat kein Gegenstück in der Erkennung.
+  function addWurf(pins, koenigFlag = false) {
+    if (editIdx !== null) {
+      if (!guardEdit()) return false;
+      const blk = current();
+      if (!Array.isArray(blk.koenig)) blk.koenig = blk.wuerfe.map(() => false);
+      if (editIdx < blk.wuerfe.length) {
+        const ctx = throwContext(blk, editIdx);
+        const cap = koenigFlag ? ctx.maxPins - 1 : ctx.maxPins;
+        if (ctx.abraeum && pins > cap) { toast(`Es ${cap === 1 ? 'steht' : 'stehen'} nur ${cap} ${koenigFlag ? 'Kranz-' : ''}Kegel`); return false; }
+        const kk = koenigFlag ? koenigKegelFor(ctx) : null;
+        blk.wuerfe[editIdx] = pins;
+        blk.kegel[editIdx] = koenigFlag ? kk : defaultKegelFor(blk, editIdx, pins);
+        blk.koenig[editIdx] = koenigFlag && kk == null;   // Flag nur, wenn Kegel offen bleiben
+        // Nachgetragen ist nachgetragen: Der Platz ist nicht mehr offen.
+        if (Array.isArray(blk.luecke)) blk.luecke[editIdx] = false;
+      }
+      const idx = editIdx;
+      editIdx = null; flashTs = Date.now(); persist(); render();
+      toast(koenigFlag ? `Wurf #${idx + 1} korrigiert · König steht` : `Wurf #${idx + 1} korrigiert`); return true;
+    }
+    return addWurfAn({ sp: state.aktiverSpieler, st: state.aktiverSatz, pins, koenigFlag });
   }
 
   // Alle k-elementigen Teilmengen von `arr` (aufsteigend, lexikografisch) als Kegel-Listen.
@@ -1143,6 +2146,8 @@ export function spielLaufendView() {
     blk.wuerfe.pop();
     blk.kegel.pop();
     if (Array.isArray(blk.koenig)) blk.koenig.pop();
+    if (Array.isArray(blk.erkannt)) blk.erkannt.pop();
+    if (Array.isArray(blk.luecke)) blk.luecke.pop();
     persist(); render();
     if (reopened) toast(`Satz ${state.aktiverSatz + 1} wieder geöffnet`);
   }
@@ -1154,6 +2159,8 @@ export function spielLaufendView() {
     blk.wuerfe.splice(editIdx, 1);
     blk.kegel.splice(editIdx, 1);
     if (Array.isArray(blk.koenig)) blk.koenig.splice(editIdx, 1);
+    if (Array.isArray(blk.erkannt)) blk.erkannt.splice(editIdx, 1);
+    if (Array.isArray(blk.luecke)) blk.luecke.splice(editIdx, 1);
     editIdx = null; persist(); render();
     toast('Wurf gelöscht');
   }
@@ -1526,6 +2533,7 @@ export function spielLaufendView() {
       ${settingsOpen ? settingsPanel() : ''}
       ${laneSettingsOpen ? laneSettingsPanel() : ''}
       ${pinPick ? pinPickPanel() : ''}
+      ${erkBild ? erkBildPanel() : ''}
       ${statsOpen ? statsPanel() : ''}`;
   }
 
@@ -1801,6 +2809,7 @@ export function spielLaufendView() {
               <button type="button" class="erf-btn ${allDone ? 'is-on' : 'danger'}" data-act="end-game">${allDone ? '↺ Spiel wieder öffnen' : '⏹ Spiel beenden (nur dieser Spieler)'}</button>
               ${linked && canEdit(sp) ? `<button type="button" class="erf-btn" data-act="release">🔓 Bahn freigeben (anderes Gerät)</button>` : ''}`}
             </div>
+            ${erkLanePanel(laneOf(sp, st))}
           </div>
         </div>
       </div>`;
@@ -1890,6 +2899,10 @@ export function spielLaufendView() {
       tabs.push(`<button type="button" role="tab" aria-selected="${sp === state.aktiverSpieler}" class="erf-ptab is-${status}${sp === state.aktiverSpieler ? ' is-active' : ''}" data-player="${sp}">
         <span class="ept-top">
           <span class="ept-bahn">B${bahn}</span>
+          ${erkHinweiseFuer(bahn).length
+            ? `<span class="ept-erk is-warn" title="Erkennung: Hinweise in der Bahneinstellung (⚙)">⚠</span>`
+            : (erkModus(bahn) === MODUS.AUTOMATIK
+              ? `<span class="ept-erk" title="Erkennung läuft — Würfe kommen von der Kamera">👁</span>` : '')}
           ${s.waiting ? `<span class="ept-warten" title="wartet auf Bahnwechsel">⏳</span>` : ''}
           ${fremdAktiv(sp) ? `<span class="ept-lock" title="wird auf anderem Gerät erfasst">🔒</span>` : ''}
           <span class="ept-total" title="Gesamtergebnis">${total}</span>
@@ -2489,8 +3502,15 @@ export function spielLaufendView() {
           const kranzHit = scan ? !!scan.kranzAt[k] : (r.modus === 'volle' && volleKranz(blk, k));
           // Neuner = Maximalwurf im Bild (alle 9 auf einmal): dauerhaftes ⭐-Abzeichen am Chip.
           const neuner = blk.wuerfe[k] === 9;
-          chips.push(`<button type="button" class="erf-chip${editIdx === k ? ' is-edit' : ''}${err ? ' is-error' : ''}${kranzHit ? ' is-koenig' : ''}${neuner ? ' is-neuner' : ''}" data-chip="${k}"${err ? ` title="${esc(err)}"` : kranzHit ? ' title="Kranz — nur der König (5) steht"' : neuner ? ' title="Alle Neune!"' : ''}>
-            <span class="ec-nr">${k + 1}${kranzHit ? ' ♔' : neuner ? ' ☆' : ''}</span><span class="ec-pins">${blk.wuerfe[k]}${err ? '⚠' : ''}</span></button>`);
+          // Von der Kamera erfasst? Das Zeichen sitzt IM Chip (kein eigenes Bedienelement
+          // je Wurf — der Beleg hängt am Bearbeiten, siehe unten).
+          const vonKamera = Array.isArray(blk.erkannt) && blk.erkannt[k] != null;
+          // Ein Platz, den die Tafelnummer aufgerissen hat und den noch niemand gefuellt
+          // hat. Er steht als 0 im Satz -- ohne eigenes Zeichen waere er von einem
+          // gewollten Fehlwurf nicht zu unterscheiden, und genau darauf kommt es an.
+          const offen = Array.isArray(blk.luecke) && !!blk.luecke[k];
+          chips.push(`<button type="button" class="erf-chip${editIdx === k ? ' is-edit' : ''}${err ? ' is-error' : ''}${kranzHit ? ' is-koenig' : ''}${neuner ? ' is-neuner' : ''}${vonKamera ? ' is-erkannt' : ''}${offen ? ' is-luecke' : ''}" data-chip="${k}"${err ? ` title="${esc(err)}"` : offen ? ' title="Von der Tafelnummer offen gelassen — bitte nachtragen"' : kranzHit ? ' title="Kranz — nur der König (5) steht"' : neuner ? ' title="Alle Neune!"' : vonKamera ? ' title="Von der Kamera erfasst — antippen, dann Tafelbild"' : ''}>
+            <span class="ec-nr">${k + 1}${kranzHit ? ' ♔' : neuner ? ' ☆' : ''}</span><span class="ec-pins">${offen ? '?' : blk.wuerfe[k]}${err ? '⚠' : ''}</span>${offen ? '<span class="ec-erk">✎</span>' : vonKamera ? '<span class="ec-erk">👁</span>' : ''}</button>`);
         } else {
           chips.push(`<span class="erf-chip is-empty" data-slot="${k}"><span class="ec-nr">${k + 1}</span><span class="ec-pins">·</span></span>`);
         }
@@ -2501,6 +3521,16 @@ export function spielLaufendView() {
         <span class="ecr-val">${t.val}${t.mark ? ' ⚠' : ''}${t.manual ? ' ✎' : ''}</span>
         <span class="ecr-count">${t.count}/${t.soll}</span>
       </span>`;
+      // Wird in DIESER Zeile gerade ein Wurf bearbeitet, der von der Kamera kam? Dann hier
+      // der Beleg. Genau in diesem Moment will man ihn sehen — man ist im Begriff, den Wert
+      // zu ändern — und so braucht kein Chip ein zweites Bedienelement.
+      let erkNote = '';
+      if (editIdx != null && editIdx >= r.start && editIdx < r.end
+          && Array.isArray(blk.erkannt) && blk.erkannt[editIdx] != null) {
+        erkNote = `<div class="erf-chip-erk"><button type="button" class="erf-btn"
+          data-act="erk-bild" data-wurf="${blk.erkannt[editIdx]}">🖼 Tafelbild zu Wurf
+          ${editIdx + 1}</button></div>`;
+      }
       // Fehlerhinweis unter der Wurfzeile (auf dem Handy ohne Tooltip sichtbar).
       let errNote = '';
       if (errors) {
@@ -2515,6 +3545,7 @@ export function spielLaufendView() {
           ${result}
         </div>
         ${errNote}
+        ${erkNote}
       </div>`;
     }).join('');
     return `<div class="erf-chips">${rows}</div>`;
@@ -2627,6 +3658,41 @@ export function spielLaufendView() {
     act('lane-settings', () => { laneSettingsOpen = true; render(); });
     act('sw-info', () => toast(swMsg)); // Status-Punkt antippen -> Klartext als Toast
     act('end-satz', toggleDone);
+    // Wurferkennung. Der Modus-Schalter steckt je Bahn in der Bahneinstellung, deshalb
+    // querySelectorAll und nicht `act`: es sind zwei Knöpfe mit derselben Aufgabe.
+    root.querySelectorAll('[data-erkmodus]').forEach((b) =>
+      b.addEventListener('click', () =>
+        erkSetzeModus(parseInt(b.dataset.erkbahn, 10), b.dataset.erkmodus)));
+    act('erk-verwerfen', erkVerwerfeSatz);
+    act('erk-hinweise-weg', () =>
+      erkHinweiseLoeschen(laneOf(state.aktiverSpieler, state.aktiverSatz)));
+    // Der Ortsnachweis. `data-erkbahn` statt der aktiven Bahn, weil die Bahneinstellung zu
+    // EINER bestimmten Bahn gehört — die aktive kann inzwischen eine andere sein.
+    const mitBahn = (name, fn) => {
+      const el = root.querySelector(`[data-act="${name}"]`);
+      if (el) el.addEventListener('click', () => fn(parseInt(el.dataset.erkbahn, 10)));
+    };
+    mitBahn('erk-verbinden', erkVerbindeStart);
+    mitBahn('erk-telefon', erkTelefonKoppeln);
+    mitBahn('erk-trennen', erkTrennen);
+    mitBahn('erk-trotzdem', (bahn) => {
+      const e = erkFuer(bahn);
+      // Auch hier die Zeile mitgeben: „Trotzdem verbinden" heißt, dass das Gerät sich
+      // gemeldet hat, nur nicht mit dem vorgegebenen Bild -- geworfen wurde trotzdem.
+      const z = erkFrei && erkFrei.befund ? erkFrei.befund.zeile : null;
+      if (e) erkVerbinde(e.id, bahn, 'egal', z);
+    });
+    act('erk-frei-ab', erkFreiAbbruch);
+    const erkBildBtn = root.querySelector('[data-act="erk-bild"]');
+    if (erkBildBtn) {
+      erkBildBtn.addEventListener('click', () =>
+        erkZeigeBild(parseInt(erkBildBtn.dataset.wurf, 10)));
+    }
+    root.querySelectorAll('[data-act="erk-bild-close"]').forEach((b) =>
+      b.addEventListener('click', (ev) => {
+        if (b.classList.contains('erf-settings-backdrop') && ev.target !== b) return;
+        erkBild = null; render();
+      }));
     act('end-game', endPlayerGame);
     act('toggle-vorschlaege', toggleVorschlaege);
     act('toggle-bahnfolge', toggleBahnfolge);
@@ -3013,6 +4079,9 @@ export function spielLaufendView() {
     // Einstellungs-Sheets: nur Schließen per Esc.
     if (settingsOpen) { if (key === 'Escape') { settingsOpen = false; render(); e.preventDefault(); } return; }
     if (laneSettingsOpen) { if (key === 'Escape') { laneSettingsOpen = false; render(); e.preventDefault(); } return; }
+    // Tafelbild: nur Schließen per Esc. Es wird aus der Wurfzeile geoeffnet, also nie
+    // gleichzeitig mit einem der Sheets darüber — die Reihenfolge hier ist unkritisch.
+    if (erkBild) { if (key === 'Escape') { erkBild = null; render(); e.preventDefault(); } return; }
     // Schnellauswahl-Pop-up: Ziffer = Bild an dieser Position wählen, Enter/Esc = schließen.
     if (pinPick) {
       if (key === 'Escape' || key === 'Enter') { pinPick = null; render(); e.preventDefault(); return; }
@@ -3058,6 +4127,10 @@ export function spielLaufendView() {
   render();
   initSync();
   initZuschauerPoll();
+  // Nach initSync: die Erkennung braucht die Besitzverhältnisse (wer darf schreiben) und
+  // die Spieler-ids für den Verweis auf die Satz-Zeile. initSync setzt beides; läuft es
+  // noch, ist der erste Durchgang eben etwas dünn und der nächste Wurf holt es nach.
+  initErkennung();
   if (!zuschauer && swActive()) {
     pollBrueckeStatus();
     bstatusTimer = setInterval(pollBrueckeStatus, 3000);

@@ -11,3 +11,15 @@ project_id = "pins-scorer"
 # Konten (die Begründung steht im Kopf von functions/sportwinner-proxy/index.ts).
 [functions.sportwinner-proxy]
 verify_jwt = true
+
+# Erkenner anlegen: nur ein angemeldetes Konto, und nur an SEINER Anlage. Die Function prüft
+# das zusätzlich selbst — sie arbeitet mit `service_role` und umgeht damit die Policies.
+[functions.erkenner-anlegen]
+verify_jwt = true
+
+# Kopplungscode einlösen: verify_jwt AUS, und zwar notwendigerweise — ein Gerät ohne Zugang
+# kann sich nicht anmelden, um einen zu bekommen. Der Code ist die Berechtigung; was ihn
+# schützt (15 Minuten, einmalig, gedeckelte Versuche, gleichlautende Fehlerantwort), steht
+# im Kopf von functions/erkenner-koppeln/index.ts.
+[functions.erkenner-koppeln]
+verify_jwt = false
