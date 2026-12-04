@@ -14,6 +14,14 @@ eine ECHTE Aufzeichnung abspielen will, nimmt `erkennung-aufzeichnung-abspielen.
     # hinterher die eigenen Zeilen wieder entfernen:
     python tools/erkennung-wuerfe-senden.py . --aufraeumen
 
+    # dasselbe gegen die PRODUKTIONS-Datenbank (erkennung/.env.prod):
+    python tools/erkennung-wuerfe-senden.py . 2 9 8 7 --prod
+    python tools/erkennung-wuerfe-senden.py . --prod --aufraeumen
+
+`--prod` gehoert ans ENDE: Vor den Wuerfen schluckt argparse die Zahlen dahinter nicht
+mehr als Wuerfe ("unrecognized arguments"). Jeder Lauf nennt sein Ziel in der ersten
+Zeile -- diese Zeile ist die Probe, nicht die Absicht.
+
 Ein Wurf ist `HOLZ`, `HOLZ:kegel,kegel,...` oder `HOLZ:bild`. Die Kegel sind die
 GEFALLENEN. Die Bahnnummer ist die, die der Erkenner meldet -- bei einem Erkenner ohne
 feste Bahn und ohne `bahn_zuordnung` ist das die Bahnnummer selbst (siehe `bahnFuerLane`
@@ -55,17 +63,21 @@ def main() -> int:
                    help="Sekunden zwischen den Wuerfen, zum Zusehen (z. B. 2)")
     p.add_argument("--aufraeumen", action="store_true",
                    help="alle Zeilen dieses Werkzeugs wieder loeschen")
+    p.add_argument("--prod", action="store_true",
+                   help="gegen die PRODUKTIONS-Datenbank statt gegen Test "
+                        "(erkennung/.env.prod statt erkennung/.env)")
     a = p.parse_args()
+    ziel = "prod" if a.prod else "test"
 
     wurzel = Path(a.wurzel).resolve()
     if a.aufraeumen:
-        aufraeumen(wurzel)
+        aufraeumen(wurzel, ziel)
         return 0
 
     if a.bahn is None or not a.wuerfe:
         p.error("Ohne --aufraeumen braucht es eine Bahn und mindestens einen Wurf.")
 
-    versand = Versand(wurzel)
+    versand = Versand(wurzel, ziel)
     print(f"Als Erkenner angemeldet an {versand.projekt}")
     zeilen = [zeile_aus(t, versand, a.bahn) for t in a.wuerfe]
     for nr, reihe in enumerate(zeilen, 1):
