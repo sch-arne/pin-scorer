@@ -34,8 +34,23 @@ MINI_JPEG = (
 MARKE = "ui-probe"
 
 
-def lies_env(wurzel: Path) -> dict:
-    pfad = wurzel / "erkennung" / ".env"
+# Welche Datenbank. Zwei Ziele, und PROD muss man ausdruecklich nennen -- siehe
+# `lies_anon`: Der eingebaute Schutz dort ist der anon-Key der App, und der zeigt beim
+# lokalen Arbeiten auf die Test-Datenbank. Wer gegen Prod probt, nimmt den Key aus
+# `erkennung/.env.prod` und sagt es mit `--prod`.
+ZIELE = {
+    "test": {"env": (".env.test", ".env"), "db": ".db-test.env"},
+    "prod": {"env": (".env.prod",), "db": ".db-prod.env"},
+}
+
+
+def lies_env(wurzel: Path, ziel: str = "test") -> dict:
+    # Das Test-Ziel nimmt `.env.test`, WENN es die Datei gibt, sonst `.env`. Grund:
+    # `erkennung/.env` ist die Datei, die der Erkenner am Spieltag liest -- sie wird vor
+    # dem Spiel auf Prod umgestellt. Ohne diese Ausweichdatei hiesse "Ziel TEST" danach
+    # still PROD, und die Probewuerfe landeten im laufenden Spiel.
+    kandidaten = [wurzel / "erkennung" / n for n in ZIELE[ziel]["env"]]
+    pfad = next((k for k in kandidaten if k.is_file()), kandidaten[-1])
     if not pfad.is_file():
         raise SystemExit(f"{pfad} fehlt -- dort steht der Erkenner-Login.")
     return dict(z.split("=", 1)
@@ -63,11 +78,20 @@ def lies_anon(wurzel: Path) -> str:
 class Versand:
     """Eine angemeldete Verbindung, die Wuerfe einzeln einfuegt."""
 
-    def __init__(self, wurzel: Path):
-        env = lies_env(wurzel)
+    def __init__(self, wurzel: Path, ziel: str = "test"):
+        if ziel not in ZIELE:
+            raise SystemExit(f"Unbekanntes Ziel '{ziel}'.")
+        env = lies_env(wurzel, ziel)
+        self.ziel = ziel
         self.projekt = env["PINS_SCORER_URL"].strip()
         self.erkenner = env["PINS_SCORER_ERKENNER"].strip()
-        self.anon = lies_anon(wurzel)
+        # Gegen Prod kommt der Key aus derselben Datei wie der Login: Die App-Konfiguration
+        # zeigt beim lokalen Arbeiten auf die Test-Datenbank, und ein Key, der nicht zum
+        # Projekt gehoert, scheitert erst bei der Anmeldung -- mit einer Meldung, die nicht
+        # sagt, woran es lag.
+        self.anon = (env["PINS_SCORER_KEY"].strip() if ziel == "prod"
+                     else lies_anon(wurzel))
+        print(f"ZIEL: {ziel.upper()}  {self.projekt}")
         self.token = self._anmelden(env["PINS_SCORER_EMAIL"].strip(),
                                     env["PINS_SCORER_PASSWORT"].strip())
 
@@ -126,7 +150,7 @@ class Versand:
             raise SystemExit(f"Wurf abgelehnt (HTTP {exc.code}): {text}")
 
 
-def aufraeumen(wurzel: Path) -> None:
+def aufraeumen(wurzel: Path, ziel: str = "test") -> None:
     """Die eigenen Testzeilen loeschen -- ueber die Datenbank, NICHT als Erkenner.
 
     Absicht der Policies: `erkannter_wurf_delete` verlangt den Verwalter des Erkenners.
@@ -143,7 +167,7 @@ def aufraeumen(wurzel: Path) -> None:
     except ImportError:
         raise SystemExit("Zum Aufraeumen braucht es psycopg2:  pip install psycopg2-binary")
 
-    pfad = wurzel / "supabase" / ".db-test.env"
+    pfad = wurzel / "supabase" / ZIELE[ziel]["db"]
     if not pfad.is_file():
         raise SystemExit(f"{pfad} fehlt -- dort gehoert PGURL=postgresql://... hinein.")
     url = next((z.split("=", 1)[1].strip()
@@ -159,6 +183,6 @@ def aufraeumen(wurzel: Path) -> None:
         cur.execute("select count(*) from erkannter_wurf where video_id = %s", [MARKE])
         rest = cur.fetchone()[0]
     verbindung.close()
-    print(f"{weg} Testzeilen entfernt, {rest} uebrig.")
+    print(f"{ziel.upper()}: {weg} Testzeilen entfernt, {rest} uebrig.")
     print("Hinweis: Was die App schon uebernommen hat, steht trotzdem noch im Satz -- dort"
           " raeumt 'erkannte Wuerfe dieses Satzes verwerfen' in der Bahneinstellung auf.")

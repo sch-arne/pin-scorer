@@ -133,11 +133,15 @@ def main() -> int:
     p.add_argument("--trocken", action="store_true", help="nur zeigen, nichts schicken")
     p.add_argument("--aufraeumen", action="store_true",
                    help="alle Zeilen dieser Werkzeuge wieder loeschen")
+    p.add_argument("--prod", action="store_true",
+                   help="gegen die PRODUKTIONS-Datenbank statt gegen Test "
+                        "(erkennung/.env.prod statt erkennung/.env)")
     a = p.parse_args()
+    ziel = "prod" if a.prod else "test"
 
     wurzel = Path(a.wurzel).resolve()
     if a.aufraeumen:
-        aufraeumen(wurzel)
+        aufraeumen(wurzel, ziel)
         return 0
 
     datei = Path(a.datei)
@@ -170,7 +174,7 @@ def main() -> int:
         print("\n(trocken -- nichts geschickt)")
         return 0
 
-    versand = Versand(wurzel)
+    versand = Versand(wurzel, ziel)
     print(f"Als Erkenner angemeldet an {versand.projekt}\n")
     vorher = None
     for w in wuerfe:
