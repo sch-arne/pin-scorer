@@ -469,7 +469,44 @@ dort echte Würfe, und am 24.11. stimmten nach dem Nachführen der Kalibrierung
   `erkenner`-Zeile per SQL, fünf Werte in die `.env`. Für den ersten Spieltag
   reicht das.
 
-### Zu Hause, ohne Kamera
+### Schritt 0, und der wichtigste: den App-Weg prüfen — ohne Kamera
+
+**Das ist der Test, der noch nie gelaufen ist, und er braucht weder Kamera noch
+Bahn.** Er geht am Küchentisch, gegen die **Test-DB**, wo Anlage, Erkenner und
+Zugang schon stehen. `tools/erkennung-wuerfe-senden.py` meldet sich als der
+echte Erkenner an und schreibt echte Zeilen — den ganzen Rest macht die App.
+
+1. `python tools/devserver.py 5173`, dann `localhost:5173`. **Anmelden**
+   (ohne Konto kein `linked`, und ohne das keine Erkennung).
+2. Spiel anlegen, **Anlage wählen**, **teilen** (ohne Teilen keine Erkennung),
+   Erfassung öffnen.
+3. Bahneinstellung → Erkennung → **„Verbinden (Bahn N)"**. Die App zeigt ein
+   Kegelbild und nennt die Kegel, die **stehen bleiben** sollen, etwa
+   `2 · 5 · 7 · 8`.
+4. Genau die schicken — `pruefeZeile` nimmt die Liste als gefallene **oder**
+   als stehende Kegel, die einfachere Richtung ist also die vorgegebene:
+
+   ```
+   python tools/erkennung-wuerfe-senden.py . 3 4:2,5,7,8
+   ```
+
+   Erwartet: Die App verbindet von selbst, Meldung
+   **„Erkenner verbunden (Bahn 3) — Bahnzuordnung bestätigt"**.
+5. Jetzt der eigentliche Punkt — Würfe, die in den Satz laufen sollen:
+
+   ```
+   python tools/erkennung-wuerfe-senden.py . 3 9 8 7 6 --pause 2
+   ```
+
+   Erwartet: Vier Würfe erscheinen im Satz, ohne dass jemand tippt.
+6. Hinterher: `python tools/erkennung-wuerfe-senden.py . --aufraeumen`
+
+**Geht Schritt 5 nicht, geht morgen an der Bahn auch nichts** — und dort fehlt
+die Ruhe, es herauszufinden. Geht er, ist die Kamerahälfte die einzige
+Unbekannte, und die hat am 24.11. nach dem Nachführen auf allen drei Bahnen
+aufs Holz gestimmt.
+
+### Dann auf Prod, zu Hause
 
 1. **Prod-DB füllen.** Im SQL-Editor des Prod-Projekts (`bajiihfyvupvsdsxwdkj`)
    erst `supabase/schema.sql`, dann `supabase/policies.sql` — komplett.
@@ -491,28 +528,33 @@ dort echte Würfe, und am 24.11. stimmten nach dem Nachführen der Kalibrierung
    steht die echte Bahnnummer schon in der Zeile. Das ist im Code
    nachgesehen, nicht geraten.
 5. **App deployen:** PR #33 nach `main`.
-6. **`erkennung/.env` auf Prod umstellen** — siehe die Falle darunter.
-7. **Anbindung prüfen, ohne auf ein Spiel zu warten:**
+6. **`erkennung/.env` auf Prod umstellen** — siehe die Falle darunter. Erst
+   jetzt, nicht vorher: Schritt 0 braucht sie auf Test.
+7. **Anbindung prüfen:**
    `.venv/Scripts/python.exe tools/pins_scorer_pruefen.py --wurf`. Die
    Probezeile steht auf Bahn 0 und geht wieder weg mit
    `delete from erkannter_wurf where video_id = 'pruefung';`
+8. **Schritt 0 gegen Prod wiederholen** — dieselben sechs Handgriffe, jetzt
+   mit dem Prod-Erkenner. Dauert zehn Minuten und prüft die Rechte dort.
 
 ### An der Bahn, vor dem Anspiel
 
-8. **Kamera finden.** Die IP wandert (dokumentiert war `10.0.0.8`, am 24.11.
+9. **Kamera finden.** Die IP wandert (dokumentiert war `10.0.0.8`, am 24.11.
    lag sie auf `172.17.0.108`). Finden statt raten: Ping-Sweep über das
    Subnetz, dann auf **Port 554 UND 9000** prüfen. Kanal **02** ist die
    Bahnansicht; **Kanal 01 ist eine andere Perspektive** und zeigt die Decke.
-9. **`tools/vorab_check.py`** gegen den Livestream. Endet es mit „SO NICHT
-   STARTEN", nennt es den Befehl zum Nachführen. Das ist der Schritt, der am
-   24.11. gefehlt hat.
-10. **Rohmitschnitt starten** (`tools/schneide_stream_mit.py`, ~49 MB/min).
+10. **`tools/vorab_check.py`** gegen den Livestream. Endet es mit „SO NICHT
+    STARTEN", nennt es den Befehl zum Nachführen. Das ist der Schritt, der am
+    24.11. gefehlt hat.
+11. **Rohmitschnitt starten** (`tools/schneide_stream_mit.py`, ~49 MB/min).
     Solange die Erkennung nicht lange trägt, ist er das Wichtigste am Tag: Er
     lässt sich hinterher vollständig neu auswerten.
-11. **`tools/run_analysis.py --send`** starten.
-12. **In der App:** Spiel anlegen (Anlage wählen!), teilen, Erfassung öffnen,
-    Erkennung je Bahn einschalten → **Ortsnachweis**.
-13. **Einen Wurf gegen die Tafel prüfen**, bevor es ernst wird.
+12. **`tools/run_analysis.py --send`** starten. **Mit
+    `.venv/Scripts/python.exe`** — im System-Python ist `kegel_cv` nicht
+    importierbar, und das Werkzeug legt `src` nicht selbst in den Pfad.
+13. **Ortsnachweis mit einem echten Ball**, dann einen Wurf gegen die Tafel
+    prüfen. Hier ist zum ersten Mal die Kamera im Spiel — alles davor ist
+    schon bewiesen.
 
 ### Die Falle beim Umstellen der `.env`
 
@@ -538,8 +580,13 @@ Kamera → Erkennung → `erkannter_wurf`. Die App-Seite —
 verarbeitet**: Der Ortsnachweis fehlte, und ohne ihn liefert `erkModus()`
 immer AUS. Die 180 Würfe am Ende wurden per SQL eingetragen und haben genau
 diesen Code umgangen. Bewiesen ist das Datenformat, nicht der Code, der es im
-Betrieb füllt. **Schritt 12 und 13 sind deshalb der eigentliche Test des
-Tages**, nicht die Erkennung.
+Betrieb füllt.
+
+**Und genau deshalb steht Schritt 0 oben.** Dieser Weg braucht keine Kamera:
+`tools/erkennung-wuerfe-senden.py` meldet sich als der echte Erkenner an und
+schreibt echte Zeilen, und alles danach ist dieselbe App-Logik wie am
+Spieltag. Der Test gehört also NICHT an die Bahn, wo die Zeit fehlt und drei
+Leute warten — er gehört an den Küchentisch, am Abend vorher.
 
 Und die Messung, die oben unter „Was offen blieb" steht, ist weiter offen:
 **ob ein am Bedienpult gestelltes Kegelbild überhaupt eine Zeile erzeugt.**
